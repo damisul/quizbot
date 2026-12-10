@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import matching
+from questions import QuestionBase
 
 BASE = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("QUIZBOT_DB") or (BASE / "quizbot.db"))
@@ -210,23 +211,26 @@ def display_name(msg: dict) -> str:
 
 # ---- вопросы ---------------------------------------------------------------
 
-def load_questions() -> list[dict]:
-    data = json.loads(QUESTIONS_PATH.read_text(encoding="utf-8"))
-    questions = data["questions"] if isinstance(data, dict) else data
-    ids = [q["id"] for q in questions]
-    if len(set(ids)) != len(ids):
-        raise SystemExit("questions.json: повторяющиеся id")
-    return questions
+_question_base: QuestionBase | None = None
+
+
+def question_base() -> QuestionBase:
+    """База вопросов: читается с диска один раз за запуск."""
+    global _question_base
+    if _question_base is None:
+        _question_base = QuestionBase.load(QUESTIONS_PATH)
+    return _question_base
 
 
 def pick_question(conn) -> dict | None:
-    questions = load_questions()
+    """Вопрос, которого ещё не было; когда круг кончился — начинаем заново."""
+    base = question_base()
     used = set(state_get(conn, "used", []))
-    fresh = [q for q in questions if q["id"] not in used]
-    if not fresh:                     # круг закончился — начинаем заново
+    question = base.pick(used)
+    if question is None and used:
         state_set(conn, "used", [])
-        fresh = questions
-    return random.choice(fresh)
+        question = base.pick(set())
+    return question
 
 
 def active_round(conn):
@@ -264,7 +268,7 @@ def ask_question(conn) -> bool:
 
 def close_round(conn, row, reveal: bool = True) -> bool:
     """Закрыть раунд. Возвращает False, если его уже закрыл другой поток."""
-    question = next((q for q in load_questions() if q["id"] == row["qid"]), None)
+    question = question_base().get(row["qid"])
     closed = conn.execute("UPDATE rounds SET closed=1 WHERE id=? AND closed=0", (row["id"],)).rowcount
     conn.commit()
     if not closed:
@@ -488,7 +492,7 @@ def handle_message(conn, msg: dict) -> None:
         return
     _last_answer_ts[uid] = now
 
-    question = next((q for q in load_questions() if q["id"] == row["qid"]), None)
+    question = question_base().get(row["qid"])
     if not question:
         return
 
