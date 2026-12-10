@@ -286,6 +286,114 @@ def close_round(conn, row, reveal: bool = True) -> None:
 _last_answer_ts: dict[int, float] = {}
 
 
+# ---- состояние бота и админские команды ------------------------------------
+
+def is_stopped(conn) -> bool:
+    return bool(state_get(conn, "stopped", False))
+
+
+def paused_until(conn) -> float | None:
+    """Метка времени, до которой действует пауза (None — паузы нет)."""
+    until = state_get(conn, "paused_until")
+    if not until:
+        return None
+    until = float(until)
+    return until if time.time() < until else None
+
+
+def next_day_start(now: datetime) -> datetime:
+    """Ближайшее наступление окна (сегодняшнее или завтрашнее 10:00)."""
+    start = now.replace(hour=DAY_START // 60, minute=DAY_START % 60, second=0, microsecond=0)
+    return start if now < start else start + timedelta(days=1)
+
+
+def pretty_time(ts: float) -> str:
+    return datetime.fromtimestamp(ts, TZ_UFA).strftime("%d.%m в %H:%M")
+
+
+def is_chat_admin(msg: dict) -> bool:
+    """Админ группы или бота: список QUIZBOT_ADMINS + статус в чате."""
+    uid = (msg.get("from") or {}).get("id")
+    if not uid:
+        return False
+    if uid in ADMIN_IDS:
+        return True
+    try:
+        result = api("getChatMember", chat_id=CHAT_ID, user_id=uid).get("result") or {}
+        return result.get("status") in ("creator", "administrator")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def close_active(conn, note: str | None = None) -> bool:
+    """Закрыть текущий раунд (с показом ответа) и, если нужно, оставить сообщение."""
+    row = active_round(conn)
+    if row:
+        close_round(conn, row)
+    if note:
+        send(note)
+    return bool(row)
+
+
+def maybe_ask(conn) -> bool:
+    """Задать вопрос, если бот не остановлен/на паузе и окно открыто."""
+    if is_stopped(conn) or paused_until(conn):
+        return False
+    if active_round(conn):
+        return False
+    if not can_ask(datetime.now(TZ_UFA)):
+        send(f"Сейчас вопросов нет: окно {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
+             f"{DAY_END // 60:02d}:{DAY_END % 60:02d} по Уфе.")
+        return False
+    ask_question(conn)
+    return True
+
+
+HELP_TEXT = (
+    "Я задаю вопросы из базы ЧГК. Правильный ответ — пишите прямо в чат "
+    "(опечатки прощаю). За верный ответ +1.\n\n"
+    "/top — таблица счёта\n"
+    "/help — эта справка\n\n"
+    "Команды админов группы:\n"
+    "/pause — пауза до завтрашнего утра\n"
+    "/resume — снять паузу\n"
+    "/stop — остановить бота\n"
+    "/start — запустить снова\n"
+    "/quiz — задать вопрос немедленно\n"
+    "/skip — закрыть текущий вопрос"
+)
+
+ADMIN_COMMANDS = [
+    {"command": "top", "description": "Таблица счёта"},
+    {"command": "help", "description": "Справка"},
+    {"command": "pause", "description": "Пауза до завтрашнего утра"},
+    {"command": "resume", "description": "Снять паузу"},
+    {"command": "stop", "description": "Остановить бота"},
+    {"command": "start", "description": "Запустить бота снова"},
+    {"command": "quiz", "description": "Задать вопрос немедленно"},
+    {"command": "skip", "description": "Закрыть текущий вопрос"},
+]
+PUBLIC_COMMANDS = [
+    {"command": "top", "description": "Таблица счёта"},
+    {"command": "help", "description": "Справка"},
+]
+
+
+def register_commands() -> None:
+    """Меню команд: всем — /top и /help, админам группы — полный набор."""
+    api("setMyCommands", commands=json.dumps(PUBLIC_COMMANDS, ensure_ascii=False))
+    try:
+        api("setMyCommands",
+            commands=json.dumps(ADMIN_COMMANDS, ensure_ascii=False),
+            scope=json.dumps({"type": "chat_administrators", "chat_id": CHAT_ID}))
+    except Exception as exc:  # noqa: BLE001
+        print("меню для админов группы не установлено:", exc, flush=True)
+        print("это ожидаемо, пока бот не добавлен в группу админом — "
+              "повторите `bot.py --set-commands` после добавления", flush=True)
+    else:
+        print("меню команд обновлено", flush=True)
+
+
 def handle_message(conn, msg: dict) -> None:
     chat = msg.get("chat") or {}
     if chat.get("id") != CHAT_ID:
@@ -313,26 +421,58 @@ def handle_message(conn, msg: dict) -> None:
             send("🏆 Счёт:\n\n" + "\n".join(lines))
             return
 
-        if command == "/quiz":
-            if (msg.get("from") or {}).get("id") not in ADMIN_IDS:
+        if command in ("/stop", "/pause", "/resume", "/start", "/quiz", "/skip", "/answer"):
+            if not is_chat_admin(msg):
+                if command in ("/stop", "/pause"):
+                    send("Это команда админов группы.")
                 return
-            if row:
-                close_round(conn, row)
-            ask_question(conn)
-            return
 
-        if command in ("/skip", "/answer"):
-            if (msg.get("from") or {}).get("id") not in ADMIN_IDS:
+            if command == "/stop":
+                state_set(conn, "stopped", True)
+                state_set(conn, "paused_until", None)
+                close_active(conn, "⏹ Остановлен админом. Чтобы вернуть — /start.")
                 return
-            if row:
-                close_round(conn, row)
-            return
+
+            if command == "/pause":
+                until = next_day_start(datetime.now(TZ_UFA))
+                state_set(conn, "paused_until", until.timestamp())
+                close_active(conn, f"⏸ Пауза. Вернусь {pretty_time(until.timestamp())}.")
+                return
+
+            if command == "/resume":
+                if is_stopped(conn):
+                    send("Бот остановлен — сначала /start.")
+                    return
+                was_paused = paused_until(conn)
+                state_set(conn, "paused_until", None)
+                send("▶️ Пауза снята." if was_paused else "Пауза и не стояла.")
+                maybe_ask(conn)
+                return
+
+            if command == "/start":
+                state_set(conn, "stopped", False)
+                state_set(conn, "paused_until", None)
+                if not maybe_ask(conn):
+                    send(f"▶️ Запущен. Вопросы — в окне {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
+                         f"{DAY_END // 60:02d}:{DAY_END % 60:02d}.")
+                return
+
+            if command == "/quiz":
+                if is_stopped(conn) or paused_until(conn):
+                    send("Бот на паузе или остановлен — сначала /start или /resume.")
+                    return
+                if row:
+                    close_round(conn, row)
+                ask_question(conn)
+                return
+
+            if command in ("/skip", "/answer"):
+                if row:
+                    close_round(conn, row)
+                return
 
         if command in ("/help", "/start"):
-            send(
-                "Я задаю вопросы из базы ЧГК. Правильный ответ — пишите прямо в чат "
-                "(опечатки прощаю). За верный ответ +1. /top — таблица счёта."
-            )
+            send(HELP_TEXT)
             return
         return
 
@@ -371,6 +511,8 @@ def handle_message(conn, msg: dict) -> None:
         send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
              reply_to=msg.get("message_id"))
         now_dt = datetime.now(TZ_UFA)
+        if is_stopped(conn) or paused_until(conn):
+            return                                   # бот на паузе — новый не задаём
         if can_ask(now_dt):
             ask_question(conn)                       # сразу следующий вопрос
         elif in_day(now_dt):
@@ -397,6 +539,15 @@ def handle_message(conn, msg: dict) -> None:
 
 def tick(conn, now: datetime) -> str:
     """Один шаг планировщика. Возвращает описание действия (для логов и тестов)."""
+    # авто-снятие паузы: /pause действует до ближайшего утра
+    stored = state_get(conn, "paused_until")
+    if stored and time.time() >= float(stored):
+        state_set(conn, "paused_until", None)
+        send("▶️ Пауза закончилась — продолжаю задавать вопросы.")
+
+    if is_stopped(conn) or paused_until(conn):
+        return "frozen"
+
     row = active_round(conn)
     if row and row["deadline"] is not None and time.time() > row["deadline"]:
         close_round(conn, row)          # показать ответ
@@ -481,6 +632,11 @@ def selftest() -> None:
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
+    elif "--set-commands" in sys.argv:
+        # обновить меню команд в Telegram: python3 bot.py --set-commands
+        if not TOKEN:
+            raise SystemExit("Нет токена: нужен QUIZBOT_TOKEN")
+        register_commands()
     elif "--ask" in sys.argv:
         # разовая отправка вопроса (проверка после установки): python3 bot.py --ask
         connection = db()
