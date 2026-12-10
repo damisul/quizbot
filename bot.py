@@ -373,7 +373,6 @@ HELP_TEXT = (
     "/resume — снять паузу\n"
     "/stop — остановить бота\n"
     "/start — запустить снова\n"
-    "/quiz — задать вопрос немедленно\n"
     "/next — закрыть вопрос с ответом и задать другой"
 )
 
@@ -385,7 +384,7 @@ ADMIN_COMMANDS = [
     {"command": "resume", "description": "Снять паузу"},
     {"command": "stop", "description": "Остановить бота"},
     {"command": "start", "description": "Запустить бота снова"},
-    {"command": "quiz", "description": "Задать вопрос немедленно"},
+    {"command": "next", "description": "Закрыть вопрос с ответом и задать другой"},
 ]
 PUBLIC_COMMANDS = [
     {"command": "top", "description": "Таблица счёта"},
@@ -435,8 +434,7 @@ def handle_message(conn, msg: dict) -> None:
             send("🏆 Счёт:\n\n" + "\n".join(lines))
             return
 
-        if command in ("/stop", "/pause", "/resume", "/start", "/quiz",
-                       "/next", "/дальше"):
+        if command in ("/stop", "/pause", "/resume", "/start", "/next", "/дальше"):
             if not is_chat_admin(msg):
                 if command in ("/stop", "/pause"):
                     send("Это команда админов группы.")
@@ -484,15 +482,6 @@ def handle_message(conn, msg: dict) -> None:
                 if not maybe_ask(conn):
                     send(f"▶️ Запущен. Вопросы — в окне {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
                          f"{DAY_END // 60:02d}:{DAY_END % 60:02d}.")
-                return
-
-            if command == "/quiz":
-                if is_stopped(conn) or paused_until(conn):
-                    send("Бот на паузе или остановлен — сначала /start или /resume.")
-                    return
-                if row:
-                    close_round(conn, row)
-                ask_question(conn)
                 return
 
         if command in ("/help", "/start"):
