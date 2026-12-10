@@ -54,7 +54,6 @@ TOKEN = _setting("QUIZBOT_TOKEN", "")
 CHAT_ID = int(_setting("QUIZBOT_CHAT", "-1001966488076"))
 ANSWER_WINDOW = int(_setting("QUIZBOT_WINDOW", "1800"))  # секунд на ответ (30 мин)
 FUZZY = float(_setting("QUIZBOT_FUZZY", "0.88"))        # порог схожести строк
-ADMIN_IDS = {int(x) for x in _setting("QUIZBOT_ADMINS", "1526118176").split(",") if x.strip()}
 ANSWER_HINT = _setting("QUIZBOT_HINT",
                        "Отвечайте ответом на это сообщение — другие сообщения я не считаю.")
 
@@ -327,12 +326,10 @@ def pretty_time(ts: float) -> str:
 
 
 def is_chat_admin(msg: dict) -> bool:
-    """Админ группы или бота: список QUIZBOT_ADMINS + статус в чате."""
+    """Админ группы: статус creator/administrator в самом чате."""
     uid = (msg.get("from") or {}).get("id")
     if not uid:
         return False
-    if uid in ADMIN_IDS:
-        return True
     try:
         result = api("getChatMember", chat_id=CHAT_ID, user_id=uid).get("result") or {}
         return result.get("status") in ("creator", "administrator")

@@ -265,6 +265,39 @@ class CommandsTest(BotTest):
             self.assertEqual(len(names), len(set(names)), f"дубль команды в меню: {names}")
 
 
+class AdminRightsTest(unittest.TestCase):
+    """Админ — только статус в чате; отдельного списка id нет."""
+
+    def setUp(self):
+        self._saved = (bot.api, bot.CHAT_ID)
+        bot.CHAT_ID = CHAT
+
+    def tearDown(self):
+        bot.api, bot.CHAT_ID = self._saved
+
+    def status(self, value):
+        bot.api = lambda method, **kw: {"result": {"status": value}}
+        return bot.is_chat_admin({"from": {"id": 7}})
+
+    def test_chat_admins_are_admins(self):
+        for status in ("creator", "administrator"):
+            with self.subTest(status=status):
+                self.assertTrue(self.status(status))
+
+    def test_members_are_not_admins(self):
+        for status in ("member", "restricted", "left", "kicked"):
+            with self.subTest(status=status):
+                self.assertFalse(self.status(status))
+
+    def test_api_failure_is_not_admin(self):
+        def boom(method, **kw):
+            raise OSError("сеть")
+
+        bot.api = boom
+        self.assertFalse(bot.is_chat_admin({"from": {"id": 7}}))
+        self.assertFalse(bot.is_chat_admin({}))
+
+
 class RoundTest(BotTest):
     def test_second_ask_does_not_create_round(self):
         self.ask()
