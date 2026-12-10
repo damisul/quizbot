@@ -252,33 +252,48 @@ def active_round(conn):
     return conn.execute("SELECT * FROM rounds WHERE closed=0 ORDER BY id DESC LIMIT 1").fetchone()
 
 
-def ask_question(conn) -> None:
-    question = pick_question(conn)
-    if not question:
-        return
-    text = f"❓ Викторина\n\n{question['question']}\n\n{ANSWER_HINT}"
-    sent = send(text)
-    message_id = sent.get("result", {}).get("message_id")
-    used = set(state_get(conn, "used", []))
-    state_set(conn, "used", sorted(used | {question["id"]}))
-    now = time.time()
-    conn.execute(
-        "INSERT INTO rounds(qid, chat_id, message_id, started_at, deadline) VALUES(?,?,?,?,?)",
-        (question["id"], CHAT_ID, message_id, now, now + ANSWER_WINDOW),
-    )
-    conn.commit()
-    print(f"[{datetime.now(TZ_UFA):%H:%M}] вопрос {question['id']} отправлен (msg {message_id})", flush=True)
+ASK_LOCK = threading.Lock()
 
 
-def close_round(conn, row, reveal: bool = True) -> None:
+def ask_question(conn) -> bool:
+    """Задать следующий вопрос, если другого открытого нет. Возвращает, задан ли он."""
+    # опрос и планировщик работают в разных потоках: без блокировки оба могут
+    # увидеть «открытых раундов нет» и задать два вопроса подряд
+    with ASK_LOCK:
+        if active_round(conn):
+            return False
+        question = pick_question(conn)
+        if not question:
+            return False
+        text = f"❓ Викторина\n\n{question['question']}\n\n{ANSWER_HINT}"
+        sent = send(text)
+        message_id = sent.get("result", {}).get("message_id")
+        used = set(state_get(conn, "used", []))
+        state_set(conn, "used", sorted(used | {question["id"]}))
+        now = time.time()
+        conn.execute(
+            "INSERT INTO rounds(qid, chat_id, message_id, started_at, deadline) VALUES(?,?,?,?,?)",
+            (question["id"], CHAT_ID, message_id, now, now + ANSWER_WINDOW),
+        )
+        conn.commit()
+        print(f"[{datetime.now(TZ_UFA):%H:%M}] вопрос {question['id']} отправлен (msg {message_id})",
+              flush=True)
+        return True
+
+
+def close_round(conn, row, reveal: bool = True) -> bool:
+    """Закрыть раунд. Возвращает False, если его уже закрыл другой поток."""
     question = next((q for q in load_questions() if q["id"] == row["qid"]), None)
-    conn.execute("UPDATE rounds SET closed=1 WHERE id=?", (row["id"],))
+    closed = conn.execute("UPDATE rounds SET closed=1 WHERE id=? AND closed=0", (row["id"],)).rowcount
     conn.commit()
+    if not closed:
+        return False
     if not question:
-        return
+        return True
     if reveal:
         comment = f"\n\n{question['comment']}" if question.get("comment") else ""
         send(f"Ответ: {question['answer']}.{comment}", reply_to=row["message_id"])
+    return True
 
 
 # ---- обработка сообщений ---------------------------------------------------
@@ -345,14 +360,14 @@ def maybe_ask(conn) -> bool:
         send(f"Сейчас вопросов нет: окно {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
              f"{DAY_END // 60:02d}:{DAY_END % 60:02d} по Уфе.")
         return False
-    ask_question(conn)
-    return True
+    return ask_question(conn)
 
 
 HELP_TEXT = (
     "Я задаю вопросы из базы ЧГК. Правильный ответ — пишите прямо в чат "
     "(опечатки прощаю). За верный ответ +1.\n\n"
     "/top — таблица счёта\n"
+    "/next — заменить текущий вопрос на другой\n"
     "/help — эта справка\n\n"
     "Команды админов группы:\n"
     "/pause — пауза до завтрашнего утра\n"
@@ -365,6 +380,7 @@ HELP_TEXT = (
 
 ADMIN_COMMANDS = [
     {"command": "top", "description": "Таблица счёта"},
+    {"command": "next", "description": "Заменить вопрос на другой"},
     {"command": "help", "description": "Справка"},
     {"command": "pause", "description": "Пауза до завтрашнего утра"},
     {"command": "resume", "description": "Снять паузу"},
@@ -375,12 +391,13 @@ ADMIN_COMMANDS = [
 ]
 PUBLIC_COMMANDS = [
     {"command": "top", "description": "Таблица счёта"},
+    {"command": "next", "description": "Заменить вопрос на другой"},
     {"command": "help", "description": "Справка"},
 ]
 
 
 def register_commands() -> None:
-    """Меню команд: всем — /top и /help, админам группы — полный набор."""
+    """Меню команд: всем — /top, /next и /help, админам группы — полный набор."""
     api("setMyCommands", commands=json.dumps(PUBLIC_COMMANDS, ensure_ascii=False))
     try:
         api("setMyCommands",
@@ -419,6 +436,20 @@ def handle_message(conn, msg: dict) -> None:
                 return
             lines = [f"{i}. {r['name']} — {r['points']}" for i, r in enumerate(rows, 1)]
             send("🏆 Счёт:\n\n" + "\n".join(lines))
+            return
+
+        if command in ("/next", "/дальше"):
+            now_dt = datetime.now(TZ_UFA)
+            if is_stopped(conn) or paused_until(conn) or not can_ask(now_dt):
+                send(f"Сейчас вопросов нет: окно {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
+                     f"{DAY_END // 60:02d}:{DAY_END % 60:02d} по Уфе.")
+                return
+            if row and time.time() - row["started_at"] < 10:
+                send("Вопрос только что задан — попробуй через несколько секунд.")
+                return
+            if row:
+                close_round(conn, row)          # показать ответ на пропущенный вопрос
+            ask_question(conn)
             return
 
         if command in ("/stop", "/pause", "/resume", "/start", "/quiz", "/skip", "/answer"):
