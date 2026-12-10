@@ -374,8 +374,7 @@ HELP_TEXT = (
     "/stop — остановить бота\n"
     "/start — запустить снова\n"
     "/quiz — задать вопрос немедленно\n"
-    "/next — заменить текущий вопрос на другой\n"
-    "/skip — закрыть текущий вопрос"
+    "/next — закрыть вопрос с ответом и задать другой"
 )
 
 ADMIN_COMMANDS = [
@@ -387,7 +386,6 @@ ADMIN_COMMANDS = [
     {"command": "stop", "description": "Остановить бота"},
     {"command": "start", "description": "Запустить бота снова"},
     {"command": "quiz", "description": "Задать вопрос немедленно"},
-    {"command": "skip", "description": "Закрыть текущий вопрос"},
 ]
 PUBLIC_COMMANDS = [
     {"command": "top", "description": "Таблица счёта"},
@@ -437,7 +435,7 @@ def handle_message(conn, msg: dict) -> None:
             send("🏆 Счёт:\n\n" + "\n".join(lines))
             return
 
-        if command in ("/stop", "/pause", "/resume", "/start", "/quiz", "/skip", "/answer",
+        if command in ("/stop", "/pause", "/resume", "/start", "/quiz",
                        "/next", "/дальше"):
             if not is_chat_admin(msg):
                 if command in ("/stop", "/pause"):
@@ -495,11 +493,6 @@ def handle_message(conn, msg: dict) -> None:
                 if row:
                     close_round(conn, row)
                 ask_question(conn)
-                return
-
-            if command in ("/skip", "/answer"):
-                if row:
-                    close_round(conn, row)
                 return
 
         if command in ("/help", "/start"):
