@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Квиз-бот для группового чата «Лампочки Ильича».
 
-Логика: по расписанию бот публикует вопрос ЧГК-формата, участники пишут ответы
-в чат, бот сверяет их с ответом и алиасами. Первый верный ответ — поздравление
+Логика: по расписанию бот публикует вопрос ЧГК-формата, участники отвечают на него
+реплаем, бот сверяет ответ с ответом и алиасами. Первый верный ответ — поздравление
 и сразу следующий вопрос. Если никто не угадал — по таймауту бот показывает
 ответ. Ведётся таблица счёта (/top).
 
@@ -52,7 +52,8 @@ CHAT_ID = int(_setting("QUIZBOT_CHAT", "-1001966488076"))
 ANSWER_WINDOW = int(_setting("QUIZBOT_WINDOW", "1800"))  # секунд на ответ (30 мин)
 FUZZY = float(_setting("QUIZBOT_FUZZY", "0.88"))        # порог схожести строк
 ADMIN_IDS = {int(x) for x in _setting("QUIZBOT_ADMINS", "1526118176").split(",") if x.strip()}
-ANSWER_HINT = _setting("QUIZBOT_HINT", "Пишите ответ прямо в чат — я слежу за сообщениями.")
+ANSWER_HINT = _setting("QUIZBOT_HINT",
+                       "Отвечайте ответом на это сообщение — другие сообщения я не считаю.")
 
 
 def _hhmm(name: str, default: str) -> int:
@@ -364,8 +365,8 @@ def maybe_ask(conn) -> bool:
 
 
 HELP_TEXT = (
-    "Я задаю вопросы из базы ЧГК. Правильный ответ — пишите прямо в чат "
-    "(опечатки прощаю). За верный ответ +1.\n\n"
+    "Я задаю вопросы из базы ЧГК. Отвечайте ответом на сообщение с вопросом, "
+    "другие сообщения я не считаю (опечатки прощаю). За верный ответ +1.\n\n"
     "/top — таблица счёта\n"
     "/help — эта справка\n\n"
     "Команды админов группы:\n"
@@ -492,6 +493,11 @@ def handle_message(conn, msg: dict) -> None:
     if not row:
         return
 
+    # ответ засчитывается только реплаем на сообщение с текущим вопросом
+    reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+    if row["message_id"] is None or reply_to != row["message_id"]:
+        return
+
     user = msg.get("from") or {}
     uid = user.get("id")
     now = time.time()
@@ -539,6 +545,11 @@ def handle_message(conn, msg: dict) -> None:
         (uid, display_name(msg)),
     )
     conn.commit()
+    left = max(0.0, (row["deadline"] or 0) - time.time())
+    minutes = int(left // 60) + (1 if left % 60 else 0)
+    left_text = "1 минуту" if minutes == 1 else f"{minutes} мин"
+    send(f"❌ Неверно. До автоматического закрытия вопроса осталось {left_text}.",
+         reply_to=msg.get("message_id"))
 
 
 # ---- планировщик -----------------------------------------------------------
