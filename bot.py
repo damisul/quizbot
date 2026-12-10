@@ -367,7 +367,6 @@ HELP_TEXT = (
     "Я задаю вопросы из базы ЧГК. Правильный ответ — пишите прямо в чат "
     "(опечатки прощаю). За верный ответ +1.\n\n"
     "/top — таблица счёта\n"
-    "/next — заменить текущий вопрос на другой\n"
     "/help — эта справка\n\n"
     "Команды админов группы:\n"
     "/pause — пауза до завтрашнего утра\n"
@@ -375,6 +374,7 @@ HELP_TEXT = (
     "/stop — остановить бота\n"
     "/start — запустить снова\n"
     "/quiz — задать вопрос немедленно\n"
+    "/next — заменить текущий вопрос на другой\n"
     "/skip — закрыть текущий вопрос"
 )
 
@@ -391,13 +391,12 @@ ADMIN_COMMANDS = [
 ]
 PUBLIC_COMMANDS = [
     {"command": "top", "description": "Таблица счёта"},
-    {"command": "next", "description": "Заменить вопрос на другой"},
     {"command": "help", "description": "Справка"},
 ]
 
 
 def register_commands() -> None:
-    """Меню команд: всем — /top, /next и /help, админам группы — полный набор."""
+    """Меню команд: всем — /top и /help, админам группы — полный набор."""
     api("setMyCommands", commands=json.dumps(PUBLIC_COMMANDS, ensure_ascii=False))
     try:
         api("setMyCommands",
@@ -438,24 +437,25 @@ def handle_message(conn, msg: dict) -> None:
             send("🏆 Счёт:\n\n" + "\n".join(lines))
             return
 
-        if command in ("/next", "/дальше"):
-            now_dt = datetime.now(TZ_UFA)
-            if is_stopped(conn) or paused_until(conn) or not can_ask(now_dt):
-                send(f"Сейчас вопросов нет: окно {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
-                     f"{DAY_END // 60:02d}:{DAY_END % 60:02d} по Уфе.")
-                return
-            if row and time.time() - row["started_at"] < 10:
-                send("Вопрос только что задан — попробуй через несколько секунд.")
-                return
-            if row:
-                close_round(conn, row)          # показать ответ на пропущенный вопрос
-            ask_question(conn)
-            return
-
-        if command in ("/stop", "/pause", "/resume", "/start", "/quiz", "/skip", "/answer"):
+        if command in ("/stop", "/pause", "/resume", "/start", "/quiz", "/skip", "/answer",
+                       "/next", "/дальше"):
             if not is_chat_admin(msg):
                 if command in ("/stop", "/pause"):
                     send("Это команда админов группы.")
+                return
+
+            if command in ("/next", "/дальше"):
+                now_dt = datetime.now(TZ_UFA)
+                if is_stopped(conn) or paused_until(conn) or not can_ask(now_dt):
+                    send(f"Сейчас вопросов нет: окно {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
+                         f"{DAY_END // 60:02d}:{DAY_END % 60:02d} по Уфе.")
+                    return
+                if row and time.time() - row["started_at"] < 10:
+                    send("Вопрос только что задан — попробуй через несколько секунд.")
+                    return
+                if row:
+                    close_round(conn, row)      # показать ответ на пропущенный вопрос
+                ask_question(conn)
                 return
 
             if command == "/stop":
