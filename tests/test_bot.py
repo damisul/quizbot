@@ -4,6 +4,7 @@
 """
 import json
 import os
+import signal
 import sys
 import time
 import unittest
@@ -284,6 +285,24 @@ class RoundTest(BotTest):
         self.assertTrue(bot.close_round(self.conn, row))
         self.assertFalse(bot.close_round(self.conn, row))
         self.assertEqual(1, sum(1 for s in self.sent if s.startswith("Ответ:")))
+
+
+class SignalTest(unittest.TestCase):
+    """Остановка контейнера: SIGTERM должен завершать процесс сразу."""
+
+    def test_terminate_exits(self):
+        with self.assertRaises(SystemExit):
+            bot.terminate(signal.SIGTERM, None)
+
+    def test_install_signal_handlers(self):
+        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            bot.install_signal_handlers()
+            self.assertIs(signal.getsignal(signal.SIGTERM), bot.terminate)
+            self.assertIs(signal.getsignal(signal.SIGINT), bot.terminate)
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
 
 
 class SchemaTest(unittest.TestCase):
