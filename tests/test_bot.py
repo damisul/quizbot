@@ -42,7 +42,7 @@ class QuestionBaseTest(unittest.TestCase):
     """Инварианты базы вопросов."""
 
     def test_base_is_consistent(self):
-        questions = bot.load_questions()
+        questions = bot.question_base().questions
         self.assertGreater(len(questions), 0)
         for q in questions:
             with self.subTest(qid=q["id"]):
@@ -88,7 +88,7 @@ class BotTest(unittest.TestCase):
         """Задать вопрос и вернуть (открытый раунд, вопрос из базы)."""
         self.assertTrue(bot.ask_question(self.conn))
         row = bot.active_round(self.conn)
-        question = next(q for q in bot.load_questions() if q["id"] == row["qid"])
+        question = bot.question_base().get(row["qid"])
         return row, question
 
     def message(self, text, reply_to=None, uid=1, name="игрок"):

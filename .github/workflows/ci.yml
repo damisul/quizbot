@@ -21,7 +21,7 @@ jobs:
       - name: Тесты (сопоставление, база, команды, дневная статистика)
         run: python -m unittest discover -s tests -v
       - name: Синтаксис
-        run: python -m compileall -q bot.py
+        run: python -m compileall -q .
       - name: Токен не попал в репозиторий
         run: |
           if grep -rIl --exclude-dir=.git -E '[0-9]{8,10}:AA[0-9A-Za-z_-]{30,}' . ; then
