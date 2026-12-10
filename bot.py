@@ -18,6 +18,7 @@ import json
 import os
 import random
 import re
+import signal
 import sqlite3
 import sys
 import threading
@@ -649,6 +650,21 @@ def scheduler(conn) -> None:
 
 # ---- основной цикл ---------------------------------------------------------
 
+def terminate(signum, frame) -> None:
+    """Выйти по SIGTERM/SIGINT сразу.
+
+    В контейнере бот — PID 1, а ядро игнорирует сигналы с действием по умолчанию
+    для init, поэтому без обработчика `podman stop` ждёт таймаут и бьёт SIGKILL.
+    """
+    print(f"остановка: сигнал {signum}", flush=True)
+    sys.exit(0)
+
+
+def install_signal_handlers() -> None:
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
+
+
 def run() -> None:
     if not TOKEN:
         raise SystemExit("Нет токена: создайте .env с QUIZBOT_TOKEN=<токен>")
@@ -703,4 +719,5 @@ if __name__ == "__main__":
         raise SystemExit("флаги: --ask, --set-commands; "
                          "тесты: python3 -m unittest discover -s tests")
     else:
+        install_signal_handlers()
         run()

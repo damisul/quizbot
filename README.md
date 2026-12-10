@@ -78,6 +78,11 @@ python3 bot.py --set-commands
 непривилегированного uid 10001, состояние в томе `/data`). Токен **не** попадает в
 образ — `.env` исключён через `.dockerignore` и передаётся в рантайме.
 
+`podman stop quizbot` завершает процесс сразу: `bot.py` ставит обработчик SIGTERM.
+Без него контейнер не остановился бы за 10 секунд — процесс в контейнере это PID 1,
+а ядро игнорирует сигналы с действием по умолчанию для init, и podman добивал бы
+контейнер SIGKILL.
+
 ```bash
 cd /путь/к/quizbot            # здесь Dockerfile, bot.py, questions.json, compose.yaml, .env
 podman build -t localhost/quizbot:1.0 .
