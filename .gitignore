@@ -1,0 +1,16 @@
+# секреты и состояние — никогда в git
+.env
+*.db
+*.db-journal
+*.log
+selftest-run.log
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# редакторы / OS
+.idea/
+.vscode/
+.DS_Store

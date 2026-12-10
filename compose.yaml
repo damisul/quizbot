@@ -1,0 +1,27 @@
+# podman-compose up -d  (или docker compose up -d) — рецепт для запуска квиз-бота
+services:
+  quizbot:
+    build: .
+    image: localhost/quizbot:1.0
+    container_name: quizbot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      QUIZBOT_DB: /data/quizbot.db
+      QUIZBOT_START: "10:00"
+      QUIZBOT_END: "20:30"
+      QUIZBOT_WINDOW: "1800"
+    volumes:
+      - quizbot-data:/data
+    # логи в journald/podman logs; ротация не нужна
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  quizbot-data:

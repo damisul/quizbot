@@ -1,0 +1,6 @@
+.env
+*.db
+*.log
+__pycache__/
+quizbot.supervisor.conf
+selftest-run.log

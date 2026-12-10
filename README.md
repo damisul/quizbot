@@ -1,0 +1,108 @@
+# Квиз-бот «Лампочки Ильича»
+
+Telegram-бот **@damisul_chhk_bot**: задаёт вопросы ЧГК в группе, принимает ответы
+свободным текстом, поздравляет угадавшего и сразу задаёт следующий вопрос, ведёт счёт.
+
+## Режим работы
+
+- Окно рассылки: **10:00–20:30** по Уфе (UTC+5). Внутри окна в чате всегда висит
+  ровно один вопрос — это «конвейер»:
+  - верный ответ → «✅ Верно, @user! +1 очко» и **сразу** следующий вопрос;
+  - 30 минут без верного ответа → бот публикует **правильный ответ** и сразу
+    задаёт новый вопрос;
+  - новый вопрос не начинается позже 20:00, чтобы последний раунд закрылся до 20:30;
+  - после 20:30 бот молчит до 10:00 следующего дня.
+- Ответ — любое сообщение в чате (бот должен быть **админом группы**, иначе Telegram
+  отдаёт ему только реплаи на его сообщения).
+- Сверка: нормализация (регистр, ё→е, пунктуация) + сравнение по словам с поправкой
+  на морфологию (`шоколадная` ≈ `шоколадной`) + нечёткое сравнение (порог 0.88).
+  «Лишние» слова и опечатки прощаются, чужие ответы — нет.
+- `/top` — таблица счёта, `/quiz` и `/skip` — для админов из `QUIZBOT_ADMINS`.
+
+## Настройки (переменные окружения / `.env`)
+
+| Переменная | По умолчанию | Смысл |
+|---|---|---|
+| `QUIZBOT_TOKEN` | — | токен бота от BotFather (обязателен) |
+| `QUIZBOT_CHAT` | `-1001966488076` | id группы |
+| `QUIZBOT_START` | `10:00` | первый вопрос дня |
+| `QUIZBOT_END` | `20:30` | после этого бот молчит |
+| `QUIZBOT_WINDOW` | `1800` | секунд на ответ |
+| `QUIZBOT_FUZZY` | `0.88` | порог нечёткого сравнения |
+| `QUIZBOT_ADMINS` | `1526118176` | кому доступны `/quiz`, `/skip` |
+| `QUIZBOT_DB` | `<каталог бота>/quizbot.db` | путь к SQLite (в контейнере `/data/…`) |
+| `QUIZBOT_QUESTIONS` | `<каталог бота>/questions.json` | база вопросов |
+
+## Запуск в podman (рекомендуется)
+
+Образ собирается из `Dockerfile` (python:3.12-alpine, зависимостей нет, запуск от
+непривилегированного uid 10001, состояние в томе `/data`). Токен **не** попадает в
+образ — `.env` исключён через `.dockerignore` и передаётся в рантайме.
+
+```bash
+cd /путь/к/quizbot            # здесь Dockerfile, bot.py, questions.json, compose.yaml, .env
+podman build -t localhost/quizbot:1.0 .
+
+# вариант 1: compose
+podman-compose up -d          # или: docker compose up -d
+podman logs -f quizbot
+
+# вариант 2: без compose
+podman volume create quizbot-data
+podman run -d --name quizbot --restart=always \
+  --env-file .env -e QUIZBOT_DB=/data/quizbot.db \
+  -v quizbot-data:/data \
+  localhost/quizbot:1.0
+```
+
+Автозапуск после перезагрузки (rootless podman) — юнит systemd:
+
+```bash
+podman generate systemd --new --name quizbot --files
+mkdir -p ~/.config/systemd/user && mv container-quizbot.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now container-quizbot
+loginctl enable-linger $USER     # чтобы работало без активного логина
+```
+
+Обновление после правок `bot.py` или `questions.json`:
+
+```bash
+podman build -t localhost/quizbot:1.0 . && podman restart quizbot
+```
+
+Резервная копия счёта — это том с SQLite:
+
+```bash
+podman cp quizbot:/data/quizbot.db ./quizbot-backup.db
+```
+
+## Запуск без контейнера (supervisor)
+
+В каталоге лежит `quizbot.supervisor.conf` — если контейнер не нужен:
+
+```bash
+cat quizbot.supervisor.conf >> /etc/supervisor/supervisord.conf \
+ && supervisorctl reread && supervisorctl update && supervisorctl status quizbot
+```
+
+## Проверки
+
+```bash
+python3 bot.py --selftest    # база вопросов + логика сопоставления ответов
+python3 bot.py --ask         # отправить один вопрос в группу прямо сейчас
+```
+
+## Файлы
+
+- `bot.py` — вся логика, только стандартная библиотека Python.
+- `questions.json` — 467 вопросов из базы ЧГК (db.chgk.info, срез через датасет
+  `dim/what_where_when_50k`). У вопроса: `question`, `answer`, `aliases`, `comment`,
+  `source`. Пополнять просто: добавлять объекты с уникальным `id`.
+- `Dockerfile`, `.dockerignore`, `compose.yaml` — контейнерный запуск.
+- `.env` — токен и настройки (права 600, в образ не попадает).
+- `quizbot.db` — SQLite: раунды, счёт, offset апдейтов, использованные вопросы.
+
+## Фильтр базы
+
+При сборке `questions.json` отброшены: дуплеты и блицы, вопросы с раздаточным
+материалом/картинками/аудио, многочастные («1. … 2. …»), ответы длиннее 60 знаков.
