@@ -76,6 +76,41 @@ podman build -t localhost/quizbot:1.0 . && podman restart quizbot
 podman cp quizbot:/data/quizbot.db ./quizbot-backup.db
 ```
 
+## Сборка образа на GitHub (Actions → GHCR)
+
+Репозиторий уже готов к публикации: `.github/workflows/ci.yml` на каждый push в `main`
+и на теги `v*` прогоняет `--selftest` + проверку синтаксиса + скан на утёкший токен, и
+собирает мультиарх-образ (`linux/amd64,linux/arm64`) в **GHCR**:
+`ghcr.io/<владелец>/<репозиторий>:latest` и `:sha-xxxxxxx`.
+
+Один раз залить репозиторий (`.env` и `*.db` в `.gitignore`, токен в образ не попадает):
+
+```bash
+cd /путь/к/quizbot
+# вариант с gh CLI:
+gh repo create quizbot --private --source=. --remote=origin --push
+# вариант вручную: создать пустой репозиторий на github.com, затем
+git remote add origin git@github.com:<владелец>/quizbot.git && git push -u origin main
+```
+
+Забрать образ на хосте с podman:
+
+```bash
+# если пакет в GHCR сделан публичным (Settings → Packages → Change visibility):
+podman pull ghcr.io/<владелец>/quizbot:latest
+
+# если приватный — нужен PAT с правом read:packages:
+echo "$GHCR_PAT" | podman login ghcr.io -u <владелец> --password-stdin
+podman pull ghcr.io/<владелец>/quizbot:latest
+
+podman run -d --name quizbot --restart=always \
+  --env-file .env -e QUIZBOT_DB=/data/quizbot.db \
+  -v quizbot-data:/data ghcr.io/<владелец>/quizbot:latest
+```
+
+Обновление = новый push в `main` → Actions пересобирает `:latest` → на хосте
+`podman pull … && podman restart quizbot` (или systemd-юнит с `--new`).
+
 ## Запуск без контейнера (supervisor)
 
 В каталоге лежит `quizbot.supervisor.conf` — если контейнер не нужен:
