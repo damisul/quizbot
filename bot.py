@@ -621,9 +621,24 @@ def selftest() -> None:
             ok = False
     questions = load_questions()
     print(f"вопросов в базе: {len(questions)}")
-    missing = [q["id"] for q in questions if not q.get("answer") or not q.get("question")]
-    if missing:
-        print("FAIL, некорректные вопросы:", missing)
+    broken = []
+    for q in questions:
+        problems = []
+        if not q.get("question") or not q.get("answer"):
+            problems.append("пустой вопрос или ответ")
+        if "..." in q["answer"]:
+            problems.append("многоточие в ответе")
+        if q["answer"].count('"') % 2:
+            problems.append("непарная кавычка в ответе")
+        if re.search(r"Ведущему|Чтецу", q["question"]):
+            problems.append("ремарка ведущему в тексте вопроса")
+        if not is_correct(q["answer"], q):
+            problems.append("ответ не принимается сверкой")
+        if problems:
+            broken.append((q["id"], ", ".join(problems)))
+    if broken:
+        for qid, problems in broken:
+            print("FAIL,", qid, "—", problems)
         ok = False
     print("selftest:", "OK" if ok else "ОШИБКИ")
     sys.exit(0 if ok else 1)
