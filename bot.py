@@ -7,7 +7,8 @@
 ответ. Ведётся счёт за сегодня (/top).
 
 Запуск: python3 bot.py            (обычный режим, long polling)
-        python3 bot.py --selftest (проверка сопоставления ответов, без сети)
+        python3 bot.py --ask      (отправить один вопрос в группу)
+Тесты:  python3 -m unittest discover -s tests
 """
 
 from __future__ import annotations
@@ -683,55 +684,8 @@ def run() -> None:
             delay = min(delay * 2, 60)
 
 
-# ---- самопроверка ----------------------------------------------------------
-
-def selftest() -> None:
-    sample = {
-        "id": "t1",
-        "question": "Какая страна вытянута вдоль Анд и имеет пустыню Атакама?",
-        "answer": "Чили",
-        "aliases": ["Республика Чили"],
-    }
-    good = ["Чили", "чили", "ЧИЛИ!", "это чили", "чилли", "республика чили", "Чили."]
-    bad = ["Перу", "Аргентина", "", "чи", "бразилия"]
-    ok = True
-    for text in good:
-        if not is_correct(text, sample):
-            print("FAIL, не принят верный ответ:", repr(text))
-            ok = False
-    for text in bad:
-        if is_correct(text, sample):
-            print("FAIL, принят неверный ответ:", repr(text))
-            ok = False
-    questions = load_questions()
-    print(f"вопросов в базе: {len(questions)}")
-    broken = []
-    for q in questions:
-        problems = []
-        if not q.get("question") or not q.get("answer"):
-            problems.append("пустой вопрос или ответ")
-        if "..." in q["answer"]:
-            problems.append("многоточие в ответе")
-        if q["answer"].count('"') % 2:
-            problems.append("непарная кавычка в ответе")
-        if re.search(r"Ведущему|Чтецу", q["question"]):
-            problems.append("ремарка ведущему в тексте вопроса")
-        if not is_correct(q["answer"], q):
-            problems.append("ответ не принимается сверкой")
-        if problems:
-            broken.append((q["id"], ", ".join(problems)))
-    if broken:
-        for qid, problems in broken:
-            print("FAIL,", qid, "—", problems)
-        ok = False
-    print("selftest:", "OK" if ok else "ОШИБКИ")
-    sys.exit(0 if ok else 1)
-
-
 if __name__ == "__main__":
-    if "--selftest" in sys.argv:
-        selftest()
-    elif "--set-commands" in sys.argv:
+    if "--set-commands" in sys.argv:
         # обновить меню команд в Telegram: python3 bot.py --set-commands
         if not TOKEN:
             raise SystemExit("Нет токена: нужен QUIZBOT_TOKEN")
@@ -745,5 +699,8 @@ if __name__ == "__main__":
             print("не удалось отправить вопрос:", exc)
             print("проверьте: бот добавлен в группу как админ? chat_id в .env верный?")
             sys.exit(1)
+    elif len(sys.argv) > 1:
+        raise SystemExit("флаги: --ask, --set-commands; "
+                         "тесты: python3 -m unittest discover -s tests")
     else:
         run()
