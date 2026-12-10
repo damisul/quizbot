@@ -82,6 +82,16 @@ def can_ask(now: datetime) -> bool:
     """Можно ли начать новый вопрос: окно открыто и раунд успеет закрыться до 20:30."""
     return DAY_START <= _minutes(now) < DAY_END - ANSWER_WINDOW // 60
 
+
+def hhmm(minutes: int) -> str:
+    """Время в минутах от полуночи → «10:00»."""
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def window_text() -> str:
+    """Окно рассылки для сообщений в чат — «10:00–20:30»."""
+    return f"{hhmm(DAY_START)}–{hhmm(DAY_END)}"
+
 # ---- база ------------------------------------------------------------------
 
 def db() -> sqlite3.Connection:
@@ -148,18 +158,23 @@ def ensure_day(conn, now: datetime | None = None) -> str:
     return today
 
 
+def standings(conn, day: str) -> list[str]:
+    """Топ дня готовыми строками «1. Вася — 2»; без очков в таблицу не попадают."""
+    rows = conn.execute(
+        "SELECT name, points FROM daily WHERE day=? AND points > 0 "
+        "ORDER BY points DESC, correct DESC LIMIT 10",
+        (day,),
+    ).fetchall()
+    return [f"{i}. {r['name']} — {r['points']}" for i, r in enumerate(rows, 1)]
+
+
 def send_day_summary(conn, now: datetime | None = None) -> bool:
     """Итоги дня в чат — один раз за день. Возвращает, отправлены ли они сейчас."""
     today = day_key(now)
     if state_get(conn, "summary_sent") == today:
         return False
-    rows = conn.execute(
-        "SELECT name, points FROM daily WHERE day=? AND points > 0 "
-        "ORDER BY points DESC, correct DESC LIMIT 10",
-        (today,),
-    ).fetchall()
-    if rows:
-        lines = [f"{i}. {r['name']} — {r['points']}" for i, r in enumerate(rows, 1)]
+    lines = standings(conn, today)
+    if lines:
         send("🏁 Итоги дня:\n\n" + "\n".join(lines))
     else:
         send("🏁 Итоги дня: сегодня никто не ответил.")
@@ -342,8 +357,7 @@ def maybe_ask(conn) -> bool:
     if active_round(conn):
         return False
     if not can_ask(datetime.now(TZ_UFA)):
-        send(f"Сейчас вопросов нет: окно {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
-             f"{DAY_END // 60:02d}:{DAY_END % 60:02d} по Уфе.")
+        send(f"Сейчас вопросов нет: окно {window_text()} по Уфе.")
         return False
     return ask_question(conn)
 
@@ -401,85 +415,92 @@ def handle_message(conn, msg: dict) -> None:
     if not text:
         return
 
-    row = active_round(conn)
-    lowered = text.casefold()
+    if text.startswith("/"):
+        handle_command(conn, msg, text)
+    else:
+        handle_answer(conn, msg, text)
 
-    if lowered.startswith("/"):
-        command = lowered.split()[0].split("@")[0]
 
-        if command in ("/top", "/rating", "/счет", "/счёт"):
-            today = ensure_day(conn)          # таблица счёта живёт один день
-            rows = conn.execute(
-                "SELECT name, points FROM daily WHERE day=? AND points > 0 "
-                "ORDER BY points DESC, correct DESC LIMIT 10",
-                (today,),
-            ).fetchall()
-            if not rows:
-                send("Пока никто не набрал очков.")
-                return
-            lines = [f"{i}. {r['name']} — {r['points']}" for i, r in enumerate(rows, 1)]
-            send("🏆 Счёт за сегодня:\n\n" + "\n".join(lines))
-            return
+def handle_command(conn, msg: dict, text: str) -> None:
+    """Команды в чате: /top и /help — всем, остальные — админам группы."""
+    command = text.casefold().split()[0].split("@")[0]
 
-        if command in ("/stop", "/pause", "/resume", "/start", "/next", "/дальше"):
-            if not is_chat_admin(msg):
-                if command in ("/stop", "/pause"):
-                    send("Это команда админов группы.")
-                return
-
-            if command in ("/next", "/дальше"):
-                now_dt = datetime.now(TZ_UFA)
-                if is_stopped(conn) or paused_until(conn) or not can_ask(now_dt):
-                    send(f"Сейчас вопросов нет: окно {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
-                         f"{DAY_END // 60:02d}:{DAY_END % 60:02d} по Уфе.")
-                    return
-                if row and time.time() - row["started_at"] < 10:
-                    send("Вопрос только что задан — попробуй через несколько секунд.")
-                    return
-                if row:
-                    close_round(conn, row)      # показать ответ на пропущенный вопрос
-                ask_question(conn)
-                return
-
-            if command == "/stop":
-                state_set(conn, "stopped", True)
-                state_set(conn, "paused_until", None)
-                close_active(conn, "⏹ Остановлен админом. Чтобы вернуть — /start.")
-                return
-
-            if command == "/pause":
-                until = next_day_start(datetime.now(TZ_UFA))
-                state_set(conn, "paused_until", until.timestamp())
-                close_active(conn, f"⏸ Пауза. Вернусь {pretty_time(until.timestamp())}.")
-                return
-
-            if command == "/resume":
-                if is_stopped(conn):
-                    send("Бот остановлен — сначала /start.")
-                    return
-                was_paused = paused_until(conn)
-                state_set(conn, "paused_until", None)
-                send("▶️ Пауза снята." if was_paused else "Пауза и не стояла.")
-                maybe_ask(conn)
-                return
-
-            if command == "/start":
-                state_set(conn, "stopped", False)
-                state_set(conn, "paused_until", None)
-                if not maybe_ask(conn):
-                    send(f"▶️ Запущен. Вопросы — в окне {DAY_START // 60:02d}:{DAY_START % 60:02d}–"
-                         f"{DAY_END // 60:02d}:{DAY_END % 60:02d}.")
-                return
-
-        if command in ("/help", "/start"):
-            send(HELP_TEXT)
-            return
+    if command in ("/top", "/rating", "/счет", "/счёт"):
+        send_standings(conn)
         return
 
+    if command in ("/stop", "/pause", "/resume", "/start", "/next", "/дальше"):
+        handle_admin_command(conn, msg, command)
+        return
+
+    if command in ("/help", "/start"):
+        send(HELP_TEXT)
+
+
+def send_standings(conn) -> None:
+    """Счёт за сегодня: таблица счёта живёт один день."""
+    lines = standings(conn, ensure_day(conn))
+    if not lines:
+        send("Пока никто не набрал очков.")
+        return
+    send("🏆 Счёт за сегодня:\n\n" + "\n".join(lines))
+
+
+def handle_admin_command(conn, msg: dict, command: str) -> None:
+    if not is_chat_admin(msg):
+        if command in ("/stop", "/pause"):
+            send("Это команда админов группы.")
+        return
+
+    if command in ("/next", "/дальше"):
+        now_dt = datetime.now(TZ_UFA)
+        if is_stopped(conn) or paused_until(conn) or not can_ask(now_dt):
+            send(f"Сейчас вопросов нет: окно {window_text()} по Уфе.")
+            return
+        row = active_round(conn)
+        if row and time.time() - row["started_at"] < 10:
+            send("Вопрос только что задан — попробуй через несколько секунд.")
+            return
+        if row:
+            close_round(conn, row)      # показать ответ на пропущенный вопрос
+        ask_question(conn)
+        return
+
+    if command == "/stop":
+        state_set(conn, "stopped", True)
+        state_set(conn, "paused_until", None)
+        close_active(conn, "⏹ Остановлен админом. Чтобы вернуть — /start.")
+        return
+
+    if command == "/pause":
+        until = next_day_start(datetime.now(TZ_UFA))
+        state_set(conn, "paused_until", until.timestamp())
+        close_active(conn, f"⏸ Пауза. Вернусь {pretty_time(until.timestamp())}.")
+        return
+
+    if command == "/resume":
+        if is_stopped(conn):
+            send("Бот остановлен — сначала /start.")
+            return
+        was_paused = paused_until(conn)
+        state_set(conn, "paused_until", None)
+        send("▶️ Пауза снята." if was_paused else "Пауза и не стояла.")
+        maybe_ask(conn)
+        return
+
+    if command == "/start":
+        state_set(conn, "stopped", False)
+        state_set(conn, "paused_until", None)
+        if not maybe_ask(conn):
+            send(f"▶️ Запущен. Вопросы — в окне {window_text()}.")
+
+
+def handle_answer(conn, msg: dict, text: str) -> None:
+    """Ответ засчитывается только реплаем на сообщение с текущим вопросом."""
+    row = active_round(conn)
     if not row:
         return
 
-    # ответ засчитывается только реплаем на сообщение с текущим вопросом
     reply_to = (msg.get("reply_to_message") or {}).get("message_id")
     if row["message_id"] is None or reply_to != row["message_id"]:
         return
@@ -496,39 +517,49 @@ def handle_message(conn, msg: dict) -> None:
         return
 
     if is_correct(text, question):
-        name = display_name(msg)
-        closed = conn.execute(
-            "UPDATE rounds SET closed=1, winner_id=?, winner_name=? WHERE id=? AND closed=0",
-            (uid, name, row["id"]),
-        ).rowcount
-        if not closed:                    # раунд уже закрыт: ответ опоздал
-            return
-        today = ensure_day(conn)
-        conn.execute(
-            "INSERT INTO daily(day, user_id, name, points, correct) VALUES(?,?,?,1,1) "
-            "ON CONFLICT(day, user_id) DO UPDATE SET points=points+1, correct=correct+1, "
-            "name=excluded.name",
-            (today, uid, name),
-        )
-        conn.commit()
-        comment = f"\n{question['comment']}" if question.get("comment") else ""
-        send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
-             reply_to=msg.get("message_id"))
-        now_dt = datetime.now(TZ_UFA)
-        if is_stopped(conn) or paused_until(conn):
-            return                                   # бот на паузе — новый не задаём
-        if can_ask(now_dt):
-            ask_question(conn)                       # сразу следующий вопрос
-        else:
-            if in_day(now_dt):
-                send("На сегодня последний вопрос закрыт — продолжим завтра в "
-                     f"{DAY_START // 60:02d}:{DAY_START % 60:02d}.")
-            else:
-                send(f"Вопросов на сегодня больше нет — продолжим завтра в "
-                     f"{DAY_START // 60:02d}:{DAY_START % 60:02d}.")
-            send_day_summary(conn, now_dt)           # итоги дня
-        return
+        accept_answer(conn, msg, row, question)
+    else:
+        reject_answer(conn, msg, row)
 
+
+def accept_answer(conn, msg: dict, row, question: dict) -> None:
+    """Верный ответ: закрыть раунд, начислить очко и сразу задать следующий вопрос."""
+    uid = (msg.get("from") or {}).get("id")
+    name = display_name(msg)
+    closed = conn.execute(
+        "UPDATE rounds SET closed=1, winner_id=?, winner_name=? WHERE id=? AND closed=0",
+        (uid, name, row["id"]),
+    ).rowcount
+    if not closed:                    # раунд уже закрыт: ответ опоздал
+        return
+    today = ensure_day(conn)
+    conn.execute(
+        "INSERT INTO daily(day, user_id, name, points, correct) VALUES(?,?,?,1,1) "
+        "ON CONFLICT(day, user_id) DO UPDATE SET points=points+1, correct=correct+1, "
+        "name=excluded.name",
+        (today, uid, name),
+    )
+    conn.commit()
+    comment = f"\n{question['comment']}" if question.get("comment") else ""
+    send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
+         reply_to=msg.get("message_id"))
+    now_dt = datetime.now(TZ_UFA)
+    if is_stopped(conn) or paused_until(conn):
+        return                                   # бот на паузе — новый не задаём
+    if can_ask(now_dt):
+        ask_question(conn)                       # сразу следующий вопрос
+        return
+    if in_day(now_dt):
+        send("На сегодня последний вопрос закрыт — продолжим завтра в "
+             f"{hhmm(DAY_START)}.")
+    else:
+        send(f"Вопросов на сегодня больше нет — продолжим завтра в {hhmm(DAY_START)}.")
+    send_day_summary(conn, now_dt)               # итоги дня
+
+
+def reject_answer(conn, msg: dict, row) -> None:
+    """Неверный ответ: посчитать его и сказать, сколько осталось до закрытия."""
+    uid = (msg.get("from") or {}).get("id")
     name = display_name(msg)
     today = ensure_day(conn)
     conn.execute(
@@ -582,8 +613,8 @@ def tick(conn, now: datetime) -> str:
 
 
 def scheduler(conn) -> None:
-    print(f"планировщик запущен: вопросы с {DAY_START // 60:02d}:{DAY_START % 60:02d} "
-          f"до {DAY_END // 60:02d}:{DAY_END % 60:02d}, окно ответа {ANSWER_WINDOW // 60} мин", flush=True)
+    print(f"планировщик запущен: вопросы с {hhmm(DAY_START)} "
+          f"до {hhmm(DAY_END)}, окно ответа {ANSWER_WINDOW // 60} мин", flush=True)
     while True:
         try:
             action = tick(conn, datetime.now(TZ_UFA))
