@@ -1,5 +1,6 @@
 # секреты и состояние — никогда в git
 .env
+deploy/quizbot.env
 *.db
 *.db-journal
 *.log

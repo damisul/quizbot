@@ -55,21 +55,49 @@ python3 bot.py --set-commands
 
 ## Настройки (переменные окружения / `.env`)
 
-| Переменная | По умолчанию | Смысл |
-|---|---|---|
-| `QUIZBOT_TOKEN` | — | токен бота от BotFather (обязателен) |
-| `QUIZBOT_CHAT` | `-1001966488076` | id группы |
-| `QUIZBOT_START` | `10:00` | первый вопрос дня |
-| `QUIZBOT_END` | `20:30` | после этого бот молчит |
-| `QUIZBOT_WINDOW` | `1800` | секунд на ответ |
-| `QUIZBOT_FUZZY` | `0.88` | порог нечёткого сравнения |
-| `QUIZBOT_DB` | `<каталог бота>/quizbot.db` | путь к SQLite (в контейнере `/data/…`) |
-| `QUIZBOT_QUESTIONS` | `<каталог бота>/questions.json` | база вопросов |
+Все переменные, их смысл и значения по умолчанию — в шаблоне
+[`deploy/quizbot.env.example`](deploy/quizbot.env.example). Порядок поиска:
+переменные процесса → `.env` рядом с `bot.py` → встроенные значения.
 
 Если у хоста нет прямого доступа к `api.telegram.org`, стандартный `urllib` сам берёт
 прокси из окружения: достаточно задать `HTTPS_PROXY=http://host:port` (в `.env`
 контейнера или в юните systemd) — код менять не нужно. SOCKS без сторонних пакетов
 не поддерживается.
+
+## Прод: `deploy/`
+
+Комплект для сервера лежит в `deploy/`; собирать образ на хосте не нужно.
+
+- `deploy/compose.yaml` — запуск опубликованного `ghcr.io/damisul/quizbot:latest`
+  (образ собирает GitHub Actions, см. раздел про GHCR): long polling, том
+  `quizbot-data` на `/data`, healthcheck по SQLite, `restart: unless-stopped`,
+  ротация логов json-file (10 МБ × 3), запуск от непривилегированного uid из образа.
+- `deploy/quizbot.env.example` — шаблон файла переменных с описанием каждой
+  настройки. Блока `environment:` в `compose.yaml` нет, поэтому значения из
+  env-файла ничем не перекрываются: окно рассылки и прочие параметры берутся
+  ровно оттуда.
+
+```bash
+cd deploy
+cp quizbot.env.example quizbot.env && chmod 600 quizbot.env   # вписать токен и чат
+podman-compose -p quizbot up -d
+podman logs -f quizbot
+```
+
+`-p quizbot` фиксирует имя проекта. Без него podman-compose возьмёт имя каталога
+(`deploy`) и заведёт отдельный том `deploy_quizbot-data`: если бот раньше работал
+из корневого `compose.yaml`, база и счёт начнутся заново. Контейнер с тем же
+именем нужно предварительно остановить — `podman-compose down` в корне репозитория.
+
+Обновление — когда в GHCR появился новый `:latest`:
+
+```bash
+podman-compose -p quizbot pull && podman-compose -p quizbot up -d
+```
+
+Ярлык `io.containers.autoupdate: registry` действует только для `podman auto-update`
+с контейнерами из systemd-юнитов (Quadlet); при запуске через `podman-compose`
+он ни на что не влияет, обновление делается командами выше.
 
 ## Запуск в podman (рекомендуется)
 
@@ -182,7 +210,10 @@ python3 bot.py --ask         # отправить один вопрос в гр�
 - `questions.json` — 453 вопроса из базы ЧГК (db.chgk.info, срез через датасет
   `dim/what_where_when_50k`). У вопроса: `question`, `answer`, `aliases`, `comment`,
   `source`. Пополнять просто: добавлять объекты с уникальным `id`.
-- `Dockerfile`, `.dockerignore`, `compose.yaml` — контейнерный запуск.
+- `Dockerfile`, `.dockerignore`, `compose.yaml` — сборка образа и локальный запуск.
+- `deploy/compose.yaml`, `deploy/quizbot.env.example` — комплект для прода
+  (раздел «Прод: `deploy/`»); сам `deploy/quizbot.env` с токеном в репозиторий
+  не попадает.
 - `.env` — токен и настройки (права 600, в образ не попадает).
 - `quizbot.db` — SQLite: раунды, счёт, offset апдейтов, использованные вопросы.
 

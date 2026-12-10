@@ -1,0 +1,25 @@
+services:
+  quizbot:
+    image: ghcr.io/damisul/quizbot:latest
+    container_name: quizbot
+    pull_policy: always
+    restart: unless-stopped
+    env_file:
+      - quizbot.env   # QUIZBOT_TOKEN (600), вне репозитория
+    volumes:
+      - quizbot-data:/data
+    labels:
+      io.containers.autoupdate: registry
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sqlite3; sqlite3.connect(os.environ['QUIZBOT_DB']).execute('select 1')"]
+      interval: 2m
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+volumes:
+  quizbot-data:
