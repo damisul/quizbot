@@ -61,6 +61,11 @@ python3 bot.py --set-commands
 | `QUIZBOT_DB` | `<каталог бота>/quizbot.db` | путь к SQLite (в контейнере `/data/…`) |
 | `QUIZBOT_QUESTIONS` | `<каталог бота>/questions.json` | база вопросов |
 
+Если у хоста нет прямого доступа к `api.telegram.org`, стандартный `urllib` сам берёт
+прокси из окружения: достаточно задать `HTTPS_PROXY=http://host:port` (в `.env`
+контейнера или в юните systemd) — код менять не нужно. SOCKS без сторонних пакетов
+не поддерживается.
+
 ## Запуск в podman (рекомендуется)
 
 Образ собирается из `Dockerfile` (python:3.12-alpine, зависимостей нет, запуск от

@@ -245,9 +245,7 @@ def pick_question(conn) -> dict | None:
     if not fresh:                     # круг закончился — начинаем заново
         state_set(conn, "used", [])
         fresh = questions
-    question = random.choice(fresh)
-    state_set(conn, "used", sorted(used | {question["id"]}))
-    return question
+    return random.choice(fresh)
 
 
 def active_round(conn):
@@ -261,6 +259,8 @@ def ask_question(conn) -> None:
     text = f"❓ Викторина\n\n{question['question']}\n\n{ANSWER_HINT}"
     sent = send(text)
     message_id = sent.get("result", {}).get("message_id")
+    used = set(state_get(conn, "used", []))
+    state_set(conn, "used", sorted(used | {question["id"]}))
     now = time.time()
     conn.execute(
         "INSERT INTO rounds(qid, chat_id, message_id, started_at, deadline) VALUES(?,?,?,?,?)",
@@ -492,18 +492,15 @@ def handle_message(conn, msg: dict) -> None:
 
     if is_correct(text, question):
         name = display_name(msg)
+        closed = conn.execute(
+            "UPDATE rounds SET closed=1, winner_id=?, winner_name=? WHERE id=? AND closed=0",
+            (uid, name, row["id"]),
+        ).rowcount
+        if not closed:                    # раунд уже закрыт: ответ опоздал
+            return
         conn.execute(
             "INSERT INTO scores(user_id, name, points, correct) VALUES(?,?,1,1) "
             "ON CONFLICT(user_id) DO UPDATE SET points=points+1, correct=correct+1, name=excluded.name",
-            (uid, name),
-        )
-        conn.execute(
-            "UPDATE rounds SET closed=1, winner_id=?, winner_name=? WHERE id=?", (uid, name, row["id"])
-        )
-        conn.commit()
-        conn.execute(
-            "INSERT INTO scores(user_id, name, wrong) VALUES(?,?,0) "
-            "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name",
             (uid, name),
         )
         conn.commit()
@@ -586,17 +583,24 @@ def run() -> None:
     threading.Thread(target=scheduler, args=(conn,), daemon=True).start()
 
     offset = state_get(conn, "offset", 0)
+    delay = 5                          # пауза перед повтором после сетевой ошибки
     while True:
         try:
             resp = api("getUpdates", offset=offset, timeout=50, allowed_updates=json.dumps(["message"]))
+            delay = 5
             for update in resp.get("result", []):
                 offset = update["update_id"] + 1
                 state_set(conn, "offset", offset)
                 if "message" in update:
-                    handle_message(conn, update["message"])
+                    try:
+                        handle_message(conn, update["message"])
+                    except Exception as exc:  # noqa: BLE001
+                        # сбой отправки не должен останавливать опрос
+                        print(f"handle error ({type(exc).__name__}): {exc}", flush=True)
         except Exception as exc:  # noqa: BLE001
-            print("polling error:", exc, flush=True)
-            time.sleep(5)
+            print(f"polling error ({type(exc).__name__}): {exc}", flush=True)
+            time.sleep(delay + random.uniform(0, delay / 2))
+            delay = min(delay * 2, 60)
 
 
 # ---- самопроверка ----------------------------------------------------------
