@@ -110,6 +110,15 @@ def db() -> sqlite3.Connection:
             key TEXT PRIMARY KEY,
             value TEXT
         );
+        CREATE TABLE IF NOT EXISTS daily (
+            day TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            points INTEGER DEFAULT 0,
+            correct INTEGER DEFAULT 0,
+            wrong INTEGER DEFAULT 0,
+            PRIMARY KEY (day, user_id)
+        );
         """
     )
     conn.commit()
@@ -127,6 +136,41 @@ def state_set(conn, key: str, value) -> None:
         (key, json.dumps(value, ensure_ascii=False)),
     )
     conn.commit()
+
+
+# ---- дневная статистика ----------------------------------------------------
+
+def day_key(now: datetime | None = None) -> str:
+    return (now or datetime.now(TZ_UFA)).strftime("%Y-%m-%d")
+
+
+def ensure_day(conn, now: datetime | None = None) -> str:
+    """Начать новый день: при смене даты дневная статистика обнуляется."""
+    today = day_key(now)
+    if state_get(conn, "day") != today:
+        conn.execute("DELETE FROM daily")
+        conn.commit()
+        state_set(conn, "day", today)
+    return today
+
+
+def send_day_summary(conn, now: datetime | None = None) -> bool:
+    """Итоги дня в чат — один раз за день. Возвращает, отправлены ли они сейчас."""
+    today = day_key(now)
+    if state_get(conn, "summary_sent") == today:
+        return False
+    rows = conn.execute(
+        "SELECT name, points FROM daily WHERE day=? AND points > 0 "
+        "ORDER BY points DESC, correct DESC LIMIT 10",
+        (today,),
+    ).fetchall()
+    if rows:
+        lines = [f"{i}. {r['name']} — {r['points']}" for i, r in enumerate(rows, 1)]
+        send("🏁 Итоги дня:\n\n" + "\n".join(lines))
+    else:
+        send("🏁 Итоги дня: сегодня никто не ответил.")
+    state_set(conn, "summary_sent", today)
+    return True
 
 
 # ---- сопоставление ответов -------------------------------------------------
@@ -517,10 +561,17 @@ def handle_message(conn, msg: dict) -> None:
         ).rowcount
         if not closed:                    # раунд уже закрыт: ответ опоздал
             return
+        today = ensure_day(conn)
         conn.execute(
             "INSERT INTO scores(user_id, name, points, correct) VALUES(?,?,1,1) "
             "ON CONFLICT(user_id) DO UPDATE SET points=points+1, correct=correct+1, name=excluded.name",
             (uid, name),
+        )
+        conn.execute(
+            "INSERT INTO daily(day, user_id, name, points, correct) VALUES(?,?,?,1,1) "
+            "ON CONFLICT(day, user_id) DO UPDATE SET points=points+1, correct=correct+1, "
+            "name=excluded.name",
+            (today, uid, name),
         )
         conn.commit()
         comment = f"\n{question['comment']}" if question.get("comment") else ""
@@ -531,18 +582,27 @@ def handle_message(conn, msg: dict) -> None:
             return                                   # бот на паузе — новый не задаём
         if can_ask(now_dt):
             ask_question(conn)                       # сразу следующий вопрос
-        elif in_day(now_dt):
-            send("На сегодня последний вопрос закрыт — продолжим завтра в "
-                 f"{DAY_START // 60:02d}:{DAY_START % 60:02d}.")
         else:
-            send(f"Вопросов на сегодня больше нет — продолжим завтра в "
-                 f"{DAY_START // 60:02d}:{DAY_START % 60:02d}.")
+            if in_day(now_dt):
+                send("На сегодня последний вопрос закрыт — продолжим завтра в "
+                     f"{DAY_START // 60:02d}:{DAY_START % 60:02d}.")
+            else:
+                send(f"Вопросов на сегодня больше нет — продолжим завтра в "
+                     f"{DAY_START // 60:02d}:{DAY_START % 60:02d}.")
+            send_day_summary(conn, now_dt)           # итоги дня
         return
 
+    name = display_name(msg)
+    today = ensure_day(conn)
     conn.execute(
         "INSERT INTO scores(user_id, name, wrong) VALUES(?,?,1) "
         "ON CONFLICT(user_id) DO UPDATE SET wrong=wrong+1, name=excluded.name",
-        (uid, display_name(msg)),
+        (uid, name),
+    )
+    conn.execute(
+        "INSERT INTO daily(day, user_id, name, wrong) VALUES(?,?,?,1) "
+        "ON CONFLICT(day, user_id) DO UPDATE SET wrong=wrong+1, name=excluded.name",
+        (today, uid, name),
     )
     conn.commit()
     left = max(0.0, (row["deadline"] or 0) - time.time())
@@ -560,6 +620,9 @@ def handle_message(conn, msg: dict) -> None:
 
 def tick(conn, now: datetime) -> str:
     """Один шаг планировщика. Возвращает описание действия (для логов и тестов)."""
+    if in_day(now):
+        ensure_day(conn, now)           # старт окна нового дня — обнулить дневную статистику
+
     # авто-снятие паузы: /pause действует до ближайшего утра
     stored = state_get(conn, "paused_until")
     if stored and time.time() >= float(stored):
@@ -580,6 +643,9 @@ def tick(conn, now: datetime) -> str:
     if row is None and can_ask(now):
         ask_question(conn)              # сразу следующий вопрос
         action = "reveal+ask" if action == "reveal" else "ask"
+    elif row is None and in_day(now) and not can_ask(now):
+        if send_day_summary(conn, now):  # вопросы на сегодня кончились
+            action = "summary"
     return action
 
 
