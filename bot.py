@@ -597,7 +597,9 @@ def run() -> None:
         register_commands()            # меню в клиенте всегда соответствует коду
     except Exception as exc:  # noqa: BLE001
         print(f"меню команд не обновлено ({type(exc).__name__}): {exc}", flush=True)
-    threading.Thread(target=scheduler, args=(conn,), daemon=True).start()
+    # у планировщика своё соединение: одно SQLite-соединение нельзя
+    # использовать из двух потоков одновременно
+    threading.Thread(target=scheduler, args=(db(),), daemon=True).start()
 
     offset = state_get(conn, "offset", 0)
     delay = 5                          # пауза перед повтором после сетевой ошибки
