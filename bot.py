@@ -593,6 +593,10 @@ def run() -> None:
     conn = db()
     me = api("getMe").get("result", {})
     print(f"запущен как @{me.get('username')}, чат {CHAT_ID}", flush=True)
+    try:
+        register_commands()            # меню в клиенте всегда соответствует коду
+    except Exception as exc:  # noqa: BLE001
+        print(f"меню команд не обновлено ({type(exc).__name__}): {exc}", flush=True)
     threading.Thread(target=scheduler, args=(conn,), daemon=True).start()
 
     offset = state_get(conn, "offset", 0)
