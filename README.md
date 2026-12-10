@@ -106,7 +106,7 @@ podman cp quizbot:/data/quizbot.db ./quizbot-backup.db
 
 ## Сборка образа на GitHub (Actions → GHCR)
 
-Репозиторий уже готов к публикации: `.github/workflows/ci.yml` на каждый push в `main`
+Репозиторий уже готов к публикации: `.github/workflows/ci.yml` на каждый push в `master`
 и на теги `v*` прогоняет `--selftest` + проверку синтаксиса + скан на утёкший токен, и
 собирает мультиарх-образ (`linux/amd64,linux/arm64`) в **GHCR**:
 `ghcr.io/<владелец>/<репозиторий>:latest` и `:sha-xxxxxxx`.
@@ -118,7 +118,7 @@ cd /путь/к/quizbot
 # вариант с gh CLI:
 gh repo create quizbot --private --source=. --remote=origin --push
 # вариант вручную: создать пустой репозиторий на github.com, затем
-git remote add origin git@github.com:<владелец>/quizbot.git && git push -u origin main
+git remote add origin git@github.com:<владелец>/quizbot.git && git push -u origin master
 ```
 
 Забрать образ на хосте с podman:
@@ -136,7 +136,7 @@ podman run -d --name quizbot --restart=always \
   -v quizbot-data:/data ghcr.io/<владелец>/quizbot:latest
 ```
 
-Обновление = новый push в `main` → Actions пересобирает `:latest` → на хосте
+Обновление = новый push в `master` → Actions пересобирает `:latest` → на хосте
 `podman pull … && podman restart quizbot` (или systemd-юнит с `--new`).
 
 ## Запуск без контейнера (supervisor)
@@ -158,7 +158,7 @@ python3 bot.py --ask         # отправить один вопрос в гр�
 ## Файлы
 
 - `bot.py` — вся логика, только стандартная библиотека Python.
-- `questions.json` — 467 вопросов из базы ЧГК (db.chgk.info, срез через датасет
+- `questions.json` — 464 вопроса из базы ЧГК (db.chgk.info, срез через датасет
   `dim/what_where_when_50k`). У вопроса: `question`, `answer`, `aliases`, `comment`,
   `source`. Пополнять просто: добавлять объекты с уникальным `id`.
 - `Dockerfile`, `.dockerignore`, `compose.yaml` — контейнерный запуск.
@@ -169,3 +169,8 @@ python3 bot.py --ask         # отправить один вопрос в гр�
 
 При сборке `questions.json` отброшены: дуплеты и блицы, вопросы с раздаточным
 материалом/картинками/аудио, многочастные («1. … 2. …»), ответы длиннее 60 знаков.
+
+Дополнительно база вычищена от артефактов выгрузки: у ответов сняты висящие кавычки,
+скобки и многоточия, из текстов вопросов убраны ремарки «Ведущему/Чтецу», удалены
+вопросы, ответ на которые не выводится из самого текста (чёрный ящик, рисунок) или
+потерян в исходных данных.
