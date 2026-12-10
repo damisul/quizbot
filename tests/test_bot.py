@@ -259,6 +259,11 @@ class CommandsTest(BotTest):
         self.assertNotIn("skip", admin | public)
         self.assertNotIn("quiz", admin | public)
 
+    def test_menu_has_no_duplicate_commands(self):
+        for menu in (bot.PUBLIC_COMMANDS, bot.ADMIN_COMMANDS):
+            names = [c["command"] for c in menu]
+            self.assertEqual(len(names), len(set(names)), f"дубль команды в меню: {names}")
+
 
 class RoundTest(BotTest):
     def test_second_ask_does_not_create_round(self):

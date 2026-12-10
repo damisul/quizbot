@@ -416,7 +416,6 @@ HELP_TEXT = (
 
 ADMIN_COMMANDS = [
     {"command": "top", "description": "Счёт за сегодня"},
-    {"command": "next", "description": "Заменить вопрос на другой"},
     {"command": "help", "description": "Справка"},
     {"command": "pause", "description": "Пауза до завтрашнего утра"},
     {"command": "resume", "description": "Снять паузу"},
