@@ -4,7 +4,7 @@
 Логика: по расписанию бот публикует вопрос ЧГК-формата, участники отвечают на него
 реплаем, бот сверяет ответ с ответом и алиасами. Первый верный ответ — поздравление
 и сразу следующий вопрос. Если никто не угадал — по таймауту бот показывает
-ответ. Ведётся таблица счёта (/top).
+ответ. Ведётся счёт за сегодня (/top).
 
 Запуск: python3 bot.py            (обычный режим, long polling)
         python3 bot.py --selftest (проверка сопоставления ответов, без сети)
@@ -96,15 +96,6 @@ def db() -> sqlite3.Connection:
             closed INTEGER DEFAULT 0,
             winner_id INTEGER,
             winner_name TEXT
-        );
-        CREATE TABLE IF NOT EXISTS scores (
-            user_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            points INTEGER DEFAULT 0,
-            correct INTEGER DEFAULT 0,
-            wrong INTEGER DEFAULT 0,
-            last_ts REAL,
-            PRIMARY KEY (user_id)
         );
         CREATE TABLE IF NOT EXISTS state (
             key TEXT PRIMARY KEY,
@@ -411,7 +402,7 @@ def maybe_ask(conn) -> bool:
 HELP_TEXT = (
     "Я задаю вопросы из базы ЧГК. Отвечайте ответом на сообщение с вопросом, "
     "другие сообщения я не считаю (опечатки прощаю). За верный ответ +1.\n\n"
-    "/top — таблица счёта\n"
+    "/top — счёт за сегодня\n"
     "/help — эта справка\n\n"
     "Команды админов группы:\n"
     "/pause — пауза до завтрашнего утра\n"
@@ -422,7 +413,7 @@ HELP_TEXT = (
 )
 
 ADMIN_COMMANDS = [
-    {"command": "top", "description": "Таблица счёта"},
+    {"command": "top", "description": "Счёт за сегодня"},
     {"command": "next", "description": "Заменить вопрос на другой"},
     {"command": "help", "description": "Справка"},
     {"command": "pause", "description": "Пауза до завтрашнего утра"},
@@ -432,7 +423,7 @@ ADMIN_COMMANDS = [
     {"command": "next", "description": "Закрыть вопрос с ответом и задать другой"},
 ]
 PUBLIC_COMMANDS = [
-    {"command": "top", "description": "Таблица счёта"},
+    {"command": "top", "description": "Счёт за сегодня"},
     {"command": "help", "description": "Справка"},
 ]
 
@@ -469,14 +460,17 @@ def handle_message(conn, msg: dict) -> None:
         command = lowered.split()[0].split("@")[0]
 
         if command in ("/top", "/rating", "/счет", "/счёт"):
+            today = ensure_day(conn)          # таблица счёта живёт один день
             rows = conn.execute(
-                "SELECT name, points, correct, wrong FROM scores ORDER BY points DESC, correct DESC LIMIT 10"
+                "SELECT name, points FROM daily WHERE day=? AND points > 0 "
+                "ORDER BY points DESC, correct DESC LIMIT 10",
+                (today,),
             ).fetchall()
             if not rows:
                 send("Пока никто не набрал очков.")
                 return
             lines = [f"{i}. {r['name']} — {r['points']}" for i, r in enumerate(rows, 1)]
-            send("🏆 Счёт:\n\n" + "\n".join(lines))
+            send("🏆 Счёт за сегодня:\n\n" + "\n".join(lines))
             return
 
         if command in ("/stop", "/pause", "/resume", "/start", "/next", "/дальше"):
@@ -563,11 +557,6 @@ def handle_message(conn, msg: dict) -> None:
             return
         today = ensure_day(conn)
         conn.execute(
-            "INSERT INTO scores(user_id, name, points, correct) VALUES(?,?,1,1) "
-            "ON CONFLICT(user_id) DO UPDATE SET points=points+1, correct=correct+1, name=excluded.name",
-            (uid, name),
-        )
-        conn.execute(
             "INSERT INTO daily(day, user_id, name, points, correct) VALUES(?,?,?,1,1) "
             "ON CONFLICT(day, user_id) DO UPDATE SET points=points+1, correct=correct+1, "
             "name=excluded.name",
@@ -594,11 +583,6 @@ def handle_message(conn, msg: dict) -> None:
 
     name = display_name(msg)
     today = ensure_day(conn)
-    conn.execute(
-        "INSERT INTO scores(user_id, name, wrong) VALUES(?,?,1) "
-        "ON CONFLICT(user_id) DO UPDATE SET wrong=wrong+1, name=excluded.name",
-        (uid, name),
-    )
     conn.execute(
         "INSERT INTO daily(day, user_id, name, wrong) VALUES(?,?,?,1) "
         "ON CONFLICT(day, user_id) DO UPDATE SET wrong=wrong+1, name=excluded.name",
