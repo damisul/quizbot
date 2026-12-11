@@ -284,7 +284,7 @@ def ask_question(conn) -> bool:
         return True
 
 
-def close_round(conn, row, reveal: bool = True) -> bool:
+def close_round(conn, row, reveal: bool = True, intro: str = "Ответ:") -> bool:
     """Закрыть раунд. Возвращает False, если его уже закрыл другой поток."""
     question = question_base().get(row["qid"])
     closed = conn.execute("UPDATE rounds SET closed=1 WHERE id=? AND closed=0", (row["id"],)).rowcount
@@ -295,7 +295,7 @@ def close_round(conn, row, reveal: bool = True) -> bool:
         return True
     if reveal:
         comment = f"\n\n{question['comment']}" if question.get("comment") else ""
-        send(f"Ответ: {question['answer']}.{comment}", reply_to=row["message_id"])
+        send(f"{intro} {question['answer']}.{comment}", reply_to=row["message_id"])
     return True
 
 
@@ -463,7 +463,8 @@ def handle_admin_command(conn, msg: dict, command: str) -> None:
             send("Вопрос только что задан — попробуй через несколько секунд.")
             return
         if row:
-            close_round(conn, row)      # показать ответ на пропущенный вопрос
+            close_round(conn, row,
+                        intro="Хорошо, пропустим этот вопрос. Ответ был")
         ask_question(conn)
         return
 

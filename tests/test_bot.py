@@ -318,7 +318,7 @@ class CommandsTest(BotTest):
         self.conn.commit()
         self.sent.clear()
         bot.handle_message(self.conn, self.message("/next"))
-        self.assertTrue(any(s.startswith("Ответ:") for s in self.sent))
+        self.assertTrue(self.sent[0].startswith("Хорошо, пропустим этот вопрос. Ответ был"))
         self.assertEqual(1, len(self.questions_sent()))
 
     def test_help_lists_current_commands(self):
