@@ -251,7 +251,11 @@ def active_round(conn):
     return conn.execute("SELECT * FROM rounds WHERE closed=0 ORDER BY id DESC LIMIT 1").fetchone()
 
 
-ASK_LOCK = threading.Lock()
+# Раунд закрывается и задаётся из двух потоков: опроса и планировщика. Блокировка
+# нужна, чтобы планировщик не увидел «открытого раунда нет» между закрытием раунда
+# и сообщением о верном ответе и не задал следующий вопрос раньше поздравления.
+# Reentrant: ask_question зовётся из уже заблокированного участка accept_answer.
+ASK_LOCK = threading.RLock()
 
 
 def ask_question(conn) -> bool:
@@ -523,35 +527,38 @@ def accept_answer(conn, msg: dict, row, question: dict) -> None:
     """Верный ответ: закрыть раунд, начислить очко и сразу задать следующий вопрос."""
     uid = (msg.get("from") or {}).get("id")
     name = display_name(msg)
-    closed = conn.execute(
-        "UPDATE rounds SET closed=1, winner_id=?, winner_name=? WHERE id=? AND closed=0",
-        (uid, name, row["id"]),
-    ).rowcount
-    if not closed:                    # раунд уже закрыт: ответ опоздал
-        return
-    today = ensure_day(conn)
-    conn.execute(
-        "INSERT INTO daily(day, user_id, name, points, correct) VALUES(?,?,?,1,1) "
-        "ON CONFLICT(day, user_id) DO UPDATE SET points=points+1, correct=correct+1, "
-        "name=excluded.name",
-        (today, uid, name),
-    )
-    conn.commit()
-    comment = f"\n{question['comment']}" if question.get("comment") else ""
-    send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
-         reply_to=msg.get("message_id"))
-    now_dt = datetime.now(TZ_UFA)
-    if is_stopped(conn) or paused_until(conn):
-        return                                   # бот на паузе — новый не задаём
-    if can_ask(now_dt):
-        ask_question(conn)                       # сразу следующий вопрос
-        return
-    if in_day(now_dt):
-        send("На сегодня последний вопрос закрыт — продолжим завтра в "
-             f"{hhmm(DAY_START)}.")
-    else:
-        send(f"Вопросов на сегодня больше нет — продолжим завтра в {hhmm(DAY_START)}.")
-    send_day_summary(conn, now_dt)               # итоги дня
+    # закрытый раунд виден планировщику сразу, поэтому держим ASK_LOCK до конца
+    # отправки: поздравление должно уйти в чат раньше следующего вопроса
+    with ASK_LOCK:
+        closed = conn.execute(
+            "UPDATE rounds SET closed=1, winner_id=?, winner_name=? WHERE id=? AND closed=0",
+            (uid, name, row["id"]),
+        ).rowcount
+        if not closed:                # раунд уже закрыт: ответ опоздал
+            return
+        today = ensure_day(conn)
+        conn.execute(
+            "INSERT INTO daily(day, user_id, name, points, correct) VALUES(?,?,?,1,1) "
+            "ON CONFLICT(day, user_id) DO UPDATE SET points=points+1, correct=correct+1, "
+            "name=excluded.name",
+            (today, uid, name),
+        )
+        conn.commit()
+        comment = f"\n{question['comment']}" if question.get("comment") else ""
+        send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
+             reply_to=msg.get("message_id"))
+        now_dt = datetime.now(TZ_UFA)
+        if is_stopped(conn) or paused_until(conn):
+            return                               # бот на паузе — новый не задаём
+        if can_ask(now_dt):
+            ask_question(conn)                   # сразу следующий вопрос
+            return
+        if in_day(now_dt):
+            send("На сегодня последний вопрос закрыт — продолжим завтра в "
+                 f"{hhmm(DAY_START)}.")
+        else:
+            send(f"Вопросов на сегодня больше нет — продолжим завтра в {hhmm(DAY_START)}.")
+        send_day_summary(conn, now_dt)           # итоги дня
 
 
 def reject_answer(conn, msg: dict, row) -> None:

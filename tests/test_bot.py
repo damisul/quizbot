@@ -2,10 +2,13 @@
 
 Сеть не используется: транспорт (send/api) подменяется, база — SQLite в памяти.
 """
+import itertools
 import json
 import os
 import signal
 import sys
+import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime
@@ -211,6 +214,89 @@ class DailyTest(BotTest):
         self.sent.clear()
         self.assertEqual("idle", bot.tick(self.conn, datetime.now(bot.TZ_UFA)))
         self.assertEqual([], self.sent)
+
+
+class AnswerOrderTest(unittest.TestCase):
+    """Планировщик не вклинивается между закрытием раунда и поздравлением."""
+
+    def setUp(self):
+        self._saved = {name: getattr(bot, name) for name in
+                       ("send", "api", "DB_PATH", "can_ask", "in_day", "is_chat_admin", "CHAT_ID")}
+        self._tmp = tempfile.TemporaryDirectory()
+        # у планировщика своё соединение, поэтому база — файл: :memory: не виден другому потоку
+        bot.DB_PATH = os.path.join(self._tmp.name, "quizbot.db")
+        bot.CHAT_ID = CHAT
+        bot.can_ask = lambda now: True
+        bot.in_day = lambda now: True
+        bot.is_chat_admin = lambda msg: True
+        bot._last_answer_ts.clear()
+        self.sent = []
+        self._ids = itertools.count(1)
+        self.congrats_sending = threading.Event()
+        self.release_congrats = threading.Event()
+        self.threads = []
+        bot.send = self._send
+        self.conn = bot.db()
+        self.scheduler_conn = bot.db()
+
+    def tearDown(self):
+        self.release_congrats.set()
+        for thread in self.threads:
+            thread.join(5)
+        self.conn.close()
+        self.scheduler_conn.close()
+        for name, value in self._saved.items():
+            setattr(bot, name, value)
+        self._tmp.cleanup()
+
+    def _send(self, text, reply_to=None, chat_id=None):
+        # сообщение появляется в чате в момент возврата отправки, поэтому тест
+        # придерживает поздравление и смотрит, что успеет отправить планировщик
+        if text.startswith("✅"):
+            self.congrats_sending.set()
+            self.release_congrats.wait(5)
+        self.sent.append(text)
+        return {"result": {"message_id": next(self._ids)}}
+
+    def test_congratulation_goes_before_next_question(self):
+        self.assertTrue(bot.ask_question(self.conn))
+        row = bot.active_round(self.conn)
+        question = bot.question_base().get(row["qid"])
+        self.sent.clear()
+
+        msg = {"chat": {"id": CHAT}, "from": {"id": 1, "username": "игрок"},
+               "text": question["answer"], "message_id": 101,
+               "reply_to_message": {"message_id": row["message_id"]}}
+        answerer = threading.Thread(target=bot.handle_message, args=(self.conn, msg))
+        self.threads.append(answerer)
+        answerer.start()
+        self.assertTrue(self.congrats_sending.wait(5), "поздравление не отправлялось")
+
+        errors = []
+
+        def run_tick():
+            try:
+                bot.tick(self.scheduler_conn, datetime.now(bot.TZ_UFA))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        ticker = threading.Thread(target=run_tick)
+        self.threads.append(ticker)
+        ticker.start()
+        time.sleep(0.3)                  # планировщик успевает дойти до отправки вопроса
+        self.assertEqual([], [s for s in self.sent if s.startswith("❓")],
+                         "вопрос ушёл раньше поздравления")
+
+        self.release_congrats.set()
+        answerer.join(5)
+        ticker.join(5)
+        self.assertFalse(answerer.is_alive())
+        self.assertFalse(ticker.is_alive())
+        self.assertEqual([], errors)
+        self.assertEqual(["✅", "❓"], [s[0] for s in self.sent],
+                         "порядок сообщений: сначала поздравление")
+        self.assertEqual(1, len([s for s in self.sent if s.startswith("❓")]),
+                         "планировщик задал второй вопрос")
 
 
 class CommandsTest(BotTest):
