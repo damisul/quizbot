@@ -421,17 +421,66 @@ def maybe_ask(conn) -> bool:
     return ask_question(conn)
 
 
+NEXT_VOTES_REQUIRED = 3
+
+
+def skip_question(conn) -> None:
+    """Закрыть текущий вопрос с показом ответа и задать другой."""
+    now_dt = datetime.now(TZ_UFA)
+    if is_stopped(conn) or paused_until(conn) or not can_ask(now_dt):
+        send_to(conn, f"Сейчас вопросов нет: окно {window_text()} по Уфе.")
+        return
+    row = active_round(conn)
+    if row and time.time() - row["started_at"] < 10:
+        send_to(conn, "Вопрос только что задан — попробуй через несколько секунд.")
+        return
+    if row:
+        close_round(conn, row, intro="Хорошо, пропустим этот вопрос. Ответ был")
+    ask_question(conn)
+
+
+def next_votes(conn, round_id: int) -> set[int]:
+    """Голоса за смену вопроса; голоса прошлых раундов не в счёт."""
+    stored = state_get(conn, "next_votes") or {}
+    if stored.get("round") != round_id:
+        return set()
+    return set(stored.get("users") or [])
+
+
+def add_next_vote(conn, round_id: int, uid: int) -> int:
+    users = next_votes(conn, round_id) | {uid}
+    state_set(conn, "next_votes", {"round": round_id, "users": sorted(users)})
+    return len(users)
+
+
+def handle_next_command(conn, msg: dict) -> None:
+    """Админ меняет вопрос сразу; остальным нужно несколько разных голосов."""
+    if is_chat_admin(msg):
+        skip_question(conn)
+        return
+    row = active_round(conn)
+    uid = (msg.get("from") or {}).get("id")
+    if not row or not uid:
+        return
+    before = next_votes(conn, row["id"])
+    votes = add_next_vote(conn, row["id"], uid)
+    if votes >= NEXT_VOTES_REQUIRED:
+        skip_question(conn)
+    elif uid not in before:
+        send_to(conn, f"🔄 Голос за смену вопроса: {votes} из {NEXT_VOTES_REQUIRED}.")
+
+
 HELP_TEXT = (
     "Я задаю вопросы из базы ЧГК. Отвечайте ответом на сообщение с вопросом, "
     "другие сообщения я не считаю (опечатки прощаю). За верный ответ +1.\n\n"
     "/top — счёт за сегодня\n"
-    "/help — эта справка\n\n"
+    "/help — эта справка\n"
+    f"/next — сменить вопрос: админу сразу, остальным — {NEXT_VOTES_REQUIRED} голоса\n\n"
     "Команды админов группы:\n"
     "/pause — пауза до завтрашнего утра\n"
     "/resume — снять паузу\n"
     "/stop — остановить бота\n"
     "/start — запустить снова\n"
-    "/next — закрыть вопрос с ответом и задать другой\n"
     "/pack — список паков и выбор пака\n"
     "/topic — писать в эту тему (для форумов)"
 )
@@ -439,17 +488,18 @@ HELP_TEXT = (
 ADMIN_COMMANDS = [
     {"command": "top", "description": "Счёт за сегодня"},
     {"command": "help", "description": "Справка"},
+    {"command": "next", "description": f"Сменить вопрос ({NEXT_VOTES_REQUIRED} голоса или админ)"},
     {"command": "pause", "description": "Пауза до завтрашнего утра"},
     {"command": "resume", "description": "Снять паузу"},
     {"command": "stop", "description": "Остановить бота"},
     {"command": "start", "description": "Запустить бота снова"},
-    {"command": "next", "description": "Закрыть вопрос с ответом и задать другой"},
     {"command": "pack", "description": "Список паков и выбор пака"},
     {"command": "topic", "description": "Писать вопросы в эту тему"},
 ]
 PUBLIC_COMMANDS = [
     {"command": "top", "description": "Счёт за сегодня"},
     {"command": "help", "description": "Справка"},
+    {"command": "next", "description": f"Сменить вопрос ({NEXT_VOTES_REQUIRED} голоса или админ)"},
 ]
 
 
@@ -510,8 +560,12 @@ def handle_command(conn, msg: dict, text: str) -> None:
         send_standings(conn)
         return
 
-    if command in ("/stop", "/pause", "/resume", "/start", "/next", "/дальше"):
+    if command in ("/stop", "/pause", "/resume", "/start"):
         handle_admin_command(conn, msg, command)
+        return
+
+    if command in ("/next", "/дальше"):
+        handle_next_command(conn, msg)
         return
 
     if command == "/pack":
@@ -535,21 +589,6 @@ def handle_admin_command(conn, msg: dict, command: str) -> None:
     if not is_chat_admin(msg):
         if command in ("/stop", "/pause"):
             send_to(conn, "Это команда админов группы.")
-        return
-
-    if command in ("/next", "/дальше"):
-        now_dt = datetime.now(TZ_UFA)
-        if is_stopped(conn) or paused_until(conn) or not can_ask(now_dt):
-            send_to(conn, f"Сейчас вопросов нет: окно {window_text()} по Уфе.")
-            return
-        row = active_round(conn)
-        if row and time.time() - row["started_at"] < 10:
-            send_to(conn, "Вопрос только что задан — попробуй через несколько секунд.")
-            return
-        if row:
-            close_round(conn, row,
-                        intro="Хорошо, пропустим этот вопрос. Ответ был")
-        ask_question(conn)
         return
 
     if command == "/stop":

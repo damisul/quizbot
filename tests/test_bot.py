@@ -326,22 +326,59 @@ class AnswerOrderTest(unittest.TestCase):
 
 
 class CommandsTest(BotTest):
-    def test_next_requires_admin(self):
-        row, _ = self.ask()
+    def ask_old(self):
+        """Вопрос, который висит дольше 10 секунд — его можно менять."""
+        row, question = self.ask()
         self.conn.execute("UPDATE rounds SET started_at=? WHERE id=?",
                           (time.time() - 60, row["id"]))
         self.conn.commit()
+        return row, question
+
+    def test_one_player_does_not_switch_question(self):
+        row, _ = self.ask_old()
         bot.is_chat_admin = lambda msg: False
         self.sent.clear()
-        bot.handle_message(self.conn, self.message("/next"))
-        self.assertEqual([], self.sent)
+        bot.handle_message(self.conn, self.message("/next", uid=11, name="один"))
+        self.assertIn("1 из 3", self.sent[0])
+        self.assertEqual([], self.questions_sent())
         self.assertEqual(row["id"], bot.active_round(self.conn)["id"])
 
+    def test_three_players_switch_question(self):
+        row, _ = self.ask_old()
+        bot.is_chat_admin = lambda msg: False
+        self.sent.clear()
+        bot.handle_message(self.conn, self.message("/next", uid=11, name="один"))
+        bot.handle_message(self.conn, self.message("/next", uid=12, name="два"))
+        self.assertIn("2 из 3", self.sent[-1])
+        self.assertEqual(row["id"], bot.active_round(self.conn)["id"])
+        bot.handle_message(self.conn, self.message("/next", uid=13, name="три"))
+        self.assertTrue(any(s.startswith("Хорошо, пропустим этот вопрос. Ответ был")
+                            for s in self.sent))
+        self.assertEqual(1, len(self.questions_sent()))
+        self.assertNotEqual(row["id"], bot.active_round(self.conn)["id"])
+
+    def test_repeated_vote_counts_once(self):
+        row, _ = self.ask_old()
+        bot.is_chat_admin = lambda msg: False
+        self.sent.clear()
+        for _ in range(3):
+            bot.handle_message(self.conn, self.message("/next", uid=11, name="один"))
+        self.assertEqual(row["id"], bot.active_round(self.conn)["id"])
+        self.assertEqual(1, len(self.sent), "на повторные голоса бот не отвечает")
+
+    def test_votes_start_over_on_new_question(self):
+        self.ask_old()
+        bot.is_chat_admin = lambda msg: False
+        for uid in (11, 12, 13):
+            bot.handle_message(self.conn, self.message("/next", uid=uid, name=f"игрок{uid}"))
+        new_row = bot.active_round(self.conn)
+        self.sent.clear()
+        bot.handle_message(self.conn, self.message("/next", uid=14, name="новый"))
+        self.assertIn("1 из 3", self.sent[-1])
+        self.assertEqual(new_row["id"], bot.active_round(self.conn)["id"])
+
     def test_next_switches_question(self):
-        row, _ = self.ask()
-        self.conn.execute("UPDATE rounds SET started_at=? WHERE id=?",
-                          (time.time() - 60, row["id"]))
-        self.conn.commit()
+        self.ask_old()
         self.sent.clear()
         bot.handle_message(self.conn, self.message("/next"))
         self.assertTrue(self.sent[0].startswith("Хорошо, пропустим этот вопрос. Ответ был"))
@@ -363,10 +400,10 @@ class CommandsTest(BotTest):
                 bot.handle_message(self.conn, self.message(text))
                 self.assertEqual([], self.sent)
 
-    def test_public_menu_has_no_admin_commands(self):
+    def test_menus_list_expected_commands(self):
         public = {c["command"] for c in bot.PUBLIC_COMMANDS}
         admin = {c["command"] for c in bot.ADMIN_COMMANDS}
-        self.assertEqual({"top", "help"}, public)
+        self.assertEqual({"top", "help", "next"}, public)
         self.assertIn("next", admin)
         self.assertNotIn("skip", admin | public)
         self.assertNotIn("quiz", admin | public)
