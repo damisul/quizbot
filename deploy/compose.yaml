@@ -8,6 +8,7 @@ services:
       - quizbot.env   # QUIZBOT_TOKEN (600), вне репозитория
     volumes:
       - ./data:/data:U   # каталог рядом с compose.yaml; :U приводит владельца к uid из образа
+      - ./packs:/packs:ro   # паки вопросов: только чтение, владелец — пользователь хоста
     labels:
       io.containers.autoupdate: registry
     security_opt:
