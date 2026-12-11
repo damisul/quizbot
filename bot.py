@@ -130,6 +130,8 @@ def db() -> sqlite3.Connection:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(rounds)")}
     if "pack" not in columns:
         conn.execute("ALTER TABLE rounds ADD COLUMN pack INTEGER")
+    if "thread" not in columns:
+        conn.execute("ALTER TABLE rounds ADD COLUMN thread INTEGER")
     conn.commit()
     return conn
 
@@ -180,9 +182,9 @@ def send_day_summary(conn, now: datetime | None = None) -> bool:
         return False
     lines = standings(conn, today)
     if lines:
-        send("🏁 Итоги дня:\n\n" + "\n".join(lines))
+        send_to(conn, "🏁 Итоги дня:\n\n" + "\n".join(lines))
     else:
-        send("🏁 Итоги дня: сегодня никто не ответил.")
+        send_to(conn, "🏁 Итоги дня: сегодня никто не ответил.")
     state_set(conn, "summary_sent", today)
     return True
 
@@ -206,12 +208,26 @@ def api(method: str, **params):
         return json.loads(resp.read().decode())
 
 
-def send(text: str, reply_to: int | None = None, chat_id: int | None = None) -> dict:
+def selected_topic(conn) -> int | None:
+    """Тема форума для сообщений бота; None — общий чат."""
+    topic = state_get(conn, "topic")
+    return int(topic) if topic is not None else None
+
+
+def send(text: str, reply_to: int | None = None, thread: int | None = None,
+         chat_id: int | None = None) -> dict:
     params = {"chat_id": chat_id or CHAT_ID, "text": text, "disable_web_page_preview": "true"}
+    if thread:
+        params["message_thread_id"] = thread
     if reply_to:
         params["reply_to_message_id"] = reply_to
         params["allow_sending_without_reply"] = "true"
     return api("sendMessage", **params)
+
+
+def send_to(conn, text: str, reply_to: int | None = None) -> dict:
+    """Отправка в выбранную тему форума (или в общий чат)."""
+    return send(text, reply_to=reply_to, thread=selected_topic(conn))
 
 
 def send_typing(chat_id: int | None = None) -> None:
@@ -309,15 +325,16 @@ def ask_question(conn) -> bool:
         if not question:
             return False
         text = f"❓ Викторина\n\n{question['question']}\n\n{ANSWER_HINT}"
-        sent = send(text)
+        thread = selected_topic(conn)
+        sent = send(text, thread=thread)
         message_id = sent.get("result", {}).get("message_id")
         used = set(state_get(conn, "used", []))
         state_set(conn, "used", sorted(used | {question["id"]}))
         now = time.time()
         conn.execute(
-            "INSERT INTO rounds(qid, chat_id, message_id, started_at, deadline, pack) "
-            "VALUES(?,?,?,?,?,?)",
-            (question["id"], CHAT_ID, message_id, now, now + ANSWER_WINDOW, pack_id),
+            "INSERT INTO rounds(qid, chat_id, message_id, started_at, deadline, pack, thread) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (question["id"], CHAT_ID, message_id, now, now + ANSWER_WINDOW, pack_id, thread),
         )
         conn.commit()
         print(f"[{datetime.now(TZ_UFA):%H:%M}] вопрос {question['id']} отправлен (msg {message_id})",
@@ -336,7 +353,7 @@ def close_round(conn, row, reveal: bool = True, intro: str = "Ответ:") -> b
         return True
     if reveal:
         send(f"{intro} {question['answer']}.{question_suffix(question)}",
-             reply_to=row["message_id"])
+             reply_to=row["message_id"], thread=row["thread"])
     return True
 
 
@@ -388,7 +405,7 @@ def close_active(conn, note: str | None = None) -> bool:
     if row:
         close_round(conn, row)
     if note:
-        send(note)
+        send_to(conn, note)
     return bool(row)
 
 
@@ -399,7 +416,7 @@ def maybe_ask(conn) -> bool:
     if active_round(conn):
         return False
     if not can_ask(datetime.now(TZ_UFA)):
-        send(f"Сейчас вопросов нет: окно {window_text()} по Уфе.")
+        send_to(conn, f"Сейчас вопросов нет: окно {window_text()} по Уфе.")
         return False
     return ask_question(conn)
 
@@ -415,7 +432,8 @@ HELP_TEXT = (
     "/stop — остановить бота\n"
     "/start — запустить снова\n"
     "/next — закрыть вопрос с ответом и задать другой\n"
-    "/pack — список паков и выбор пака"
+    "/pack — список паков и выбор пака\n"
+    "/topic — писать в эту тему (для форумов)"
 )
 
 ADMIN_COMMANDS = [
@@ -427,6 +445,7 @@ ADMIN_COMMANDS = [
     {"command": "start", "description": "Запустить бота снова"},
     {"command": "next", "description": "Закрыть вопрос с ответом и задать другой"},
     {"command": "pack", "description": "Список паков и выбор пака"},
+    {"command": "topic", "description": "Писать вопросы в эту тему"},
 ]
 PUBLIC_COMMANDS = [
     {"command": "top", "description": "Счёт за сегодня"},
@@ -459,10 +478,28 @@ def handle_message(conn, msg: dict) -> None:
     if not text:
         return
 
+    command = text.casefold().split()[0].split("@")[0] if text.startswith("/") else ""
+    if command == "/topic":            # тему назначают из любой темы
+        handle_topic_command(conn, msg)
+        return
+    # в форуме бот живёт в одной теме: чужие сообщения не обрабатываем
+    if (msg.get("message_thread_id") or None) != selected_topic(conn):
+        return
+
     if text.startswith("/"):
         handle_command(conn, msg, text)
     else:
         handle_answer(conn, msg, text)
+
+
+def handle_topic_command(conn, msg: dict) -> None:
+    """Запомнить тему, из которой вызвали /topic; из общего чата — сбросить."""
+    if not is_chat_admin(msg):
+        return
+    thread = msg.get("message_thread_id") or None
+    state_set(conn, "topic", thread)
+    where = "общем чате" if thread is None else f"этой теме (thread {thread})"
+    send(f"📍 Дальше пишу в {where}.", thread=thread)
 
 
 def handle_command(conn, msg: dict, text: str) -> None:
@@ -482,32 +519,32 @@ def handle_command(conn, msg: dict, text: str) -> None:
         return
 
     if command in ("/help", "/start"):
-        send(HELP_TEXT)
+        send_to(conn, HELP_TEXT)
 
 
 def send_standings(conn) -> None:
     """Счёт за сегодня: таблица счёта живёт один день."""
     lines = standings(conn, ensure_day(conn))
     if not lines:
-        send("Пока никто не набрал очков.")
+        send_to(conn, "Пока никто не набрал очков.")
         return
-    send("🏆 Счёт за сегодня:\n\n" + "\n".join(lines))
+    send_to(conn, "🏆 Счёт за сегодня:\n\n" + "\n".join(lines))
 
 
 def handle_admin_command(conn, msg: dict, command: str) -> None:
     if not is_chat_admin(msg):
         if command in ("/stop", "/pause"):
-            send("Это команда админов группы.")
+            send_to(conn, "Это команда админов группы.")
         return
 
     if command in ("/next", "/дальше"):
         now_dt = datetime.now(TZ_UFA)
         if is_stopped(conn) or paused_until(conn) or not can_ask(now_dt):
-            send(f"Сейчас вопросов нет: окно {window_text()} по Уфе.")
+            send_to(conn, f"Сейчас вопросов нет: окно {window_text()} по Уфе.")
             return
         row = active_round(conn)
         if row and time.time() - row["started_at"] < 10:
-            send("Вопрос только что задан — попробуй через несколько секунд.")
+            send_to(conn, "Вопрос только что задан — попробуй через несколько секунд.")
             return
         if row:
             close_round(conn, row,
@@ -529,11 +566,11 @@ def handle_admin_command(conn, msg: dict, command: str) -> None:
 
     if command == "/resume":
         if is_stopped(conn):
-            send("Бот остановлен — сначала /start.")
+            send_to(conn, "Бот остановлен — сначала /start.")
             return
         was_paused = paused_until(conn)
         state_set(conn, "paused_until", None)
-        send("▶️ Пауза снята." if was_paused else "Пауза и не стояла.")
+        send_to(conn, "▶️ Пауза снята." if was_paused else "Пауза и не стояла.")
         maybe_ask(conn)
         return
 
@@ -541,7 +578,7 @@ def handle_admin_command(conn, msg: dict, command: str) -> None:
         state_set(conn, "stopped", False)
         state_set(conn, "paused_until", None)
         if not maybe_ask(conn):
-            send(f"▶️ Запущен. Вопросы — в окне {window_text()}.")
+            send_to(conn, f"▶️ Запущен. Вопросы — в окне {window_text()}.")
 
 
 PACK_LIST_LIMIT = 40
@@ -572,7 +609,7 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
         return
     args = text.split()[1:]
     if not args:
-        send(pack_list_text(_pack_store.list(), selected_pack(conn)))
+        send_to(conn, pack_list_text(_pack_store.list(), selected_pack(conn)))
         return
 
     target = args[0].casefold()
@@ -581,10 +618,10 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
     elif target.isdigit():
         pack_id = int(target)
         if _pack_store.get(pack_id) is None:
-            send(f"Пак {pack_id} не найден в {PACKS_DIR}.")
+            send_to(conn, f"Пак {pack_id} не найден в {PACKS_DIR}.")
             return
     else:
-        send("Выберите пак: /pack <номер> или /pack main.")
+        send_to(conn, "Выберите пак: /pack <номер> или /pack main.")
         return
 
     state_set(conn, "pack", pack_id)
@@ -593,10 +630,10 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
         close_round(conn, row)                 # переключение сразу: старый закрываем
     where = "встроенной базы" if pack_id is None else f"пака {pack_id}"
     if is_stopped(conn) or paused_until(conn) or not can_ask(datetime.now(TZ_UFA)):
-        send(f"Дальше буду задавать вопросы из {where}.")
+        send_to(conn, f"Дальше буду задавать вопросы из {where}.")
         return
     if not ask_question(conn):
-        send(f"Переключился на вопросы из {where}, но сейчас вопрос не задан.")
+        send_to(conn, f"Переключился на вопросы из {where}, но сейчас вопрос не задан.")
 
 
 def handle_answer(conn, msg: dict, text: str) -> None:
@@ -649,7 +686,7 @@ def accept_answer(conn, msg: dict, row, question: dict) -> None:
         conn.commit()
         comment = question_suffix(question)
         send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
-             reply_to=msg.get("message_id"))
+             reply_to=msg.get("message_id"), thread=row["thread"])
         now_dt = datetime.now(TZ_UFA)
         if is_stopped(conn) or paused_until(conn):
             return                               # бот на паузе — новый не задаём
@@ -657,10 +694,11 @@ def accept_answer(conn, msg: dict, row, question: dict) -> None:
             ask_question(conn)                   # сразу следующий вопрос
             return
         if in_day(now_dt):
-            send("На сегодня последний вопрос закрыт — продолжим завтра в "
-                 f"{hhmm(DAY_START)}.")
+            send_to(conn, "На сегодня последний вопрос закрыт — продолжим завтра в "
+                          f"{hhmm(DAY_START)}.")
         else:
-            send(f"Вопросов на сегодня больше нет — продолжим завтра в {hhmm(DAY_START)}.")
+            send_to(conn, f"Вопросов на сегодня больше нет — продолжим завтра в "
+                          f"{hhmm(DAY_START)}.")
         send_day_summary(conn, now_dt)           # итоги дня
 
 
@@ -679,7 +717,7 @@ def reject_answer(conn, msg: dict, row) -> None:
     minutes = int(left // 60) + (1 if left % 60 else 0)
     left_text = "1 минуту" if minutes == 1 else f"{minutes} мин"
     send(f"❌ Неверно. До автоматического закрытия вопроса осталось {left_text}.",
-         reply_to=msg.get("message_id"))
+         reply_to=msg.get("message_id"), thread=row["thread"])
 
 
 # ---- планировщик -----------------------------------------------------------
@@ -697,7 +735,7 @@ def tick(conn, now: datetime) -> str:
     stored = state_get(conn, "paused_until")
     if stored and time.time() >= float(stored):
         state_set(conn, "paused_until", None)
-        send("▶️ Пауза закончилась — продолжаю задавать вопросы.")
+        send_to(conn, "▶️ Пауза закончилась — продолжаю задавать вопросы.")
 
     if is_stopped(conn) or paused_until(conn):
         return "frozen"

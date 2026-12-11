@@ -89,6 +89,7 @@ class BotTest(unittest.TestCase):
         self._saved = {name: getattr(bot, name) for name in
                        ("send", "api", "DB_PATH", "can_ask", "in_day", "is_chat_admin", "CHAT_ID")}
         self.sent = []
+        self.threads = []
         bot.send = self._fake_send
         bot.DB_PATH = ":memory:"
         bot.CHAT_ID = CHAT
@@ -103,8 +104,9 @@ class BotTest(unittest.TestCase):
         for name, value in self._saved.items():
             setattr(bot, name, value)
 
-    def _fake_send(self, text, reply_to=None, chat_id=None):
+    def _fake_send(self, text, reply_to=None, thread=None, chat_id=None):
         self.sent.append(text)
+        self.threads.append(thread)
         return {"result": {"message_id": len(self.sent)}}
 
     # ---- вспомогательное ---------------------------------------------------
@@ -116,11 +118,13 @@ class BotTest(unittest.TestCase):
         question = bot.question_base().get(row["qid"])
         return row, question
 
-    def message(self, text, reply_to=None, uid=1, name="игрок"):
+    def message(self, text, reply_to=None, uid=1, name="игрок", thread=None):
         msg = {"chat": {"id": CHAT}, "from": {"id": uid, "username": name},
                "text": text, "message_id": 100 + uid}
         if reply_to is not None:
             msg["reply_to_message"] = {"message_id": reply_to}
+        if thread is not None:
+            msg["message_thread_id"] = thread
         return msg
 
     def reply(self, text, row, uid=1, name="игрок"):
@@ -271,7 +275,7 @@ class AnswerOrderTest(unittest.TestCase):
             setattr(bot, name, value)
         self._tmp.cleanup()
 
-    def _send(self, text, reply_to=None, chat_id=None):
+    def _send(self, text, reply_to=None, thread=None, chat_id=None):
         # сообщение появляется в чате в момент возврата отправки, поэтому тест
         # придерживает поздравление и смотрит, что успеет отправить планировщик
         if text.startswith("✅"):
@@ -551,6 +555,60 @@ class PackCommandTest(BotTest):
     def test_non_admin_is_silent(self):
         bot.is_chat_admin = lambda msg: False
         bot.handle_message(self.conn, self.message("/pack 7"))
+        self.assertEqual([], self.sent)
+
+
+class TopicTest(BotTest):
+    """Форум: бот пишет в выбранную тему и игнорирует остальные."""
+
+    def set_topic(self, thread):
+        bot.handle_message(self.conn, self.message("/topic", thread=thread))
+        self.sent.clear()
+        self.threads.clear()
+
+    def test_topic_is_saved_and_confirmed(self):
+        bot.handle_message(self.conn, self.message("/topic", thread=42))
+        self.assertEqual(42, bot.selected_topic(self.conn))
+        self.assertEqual([42], self.threads)
+        self.assertTrue(self.sent[0].startswith("📍"))
+
+    def test_topic_can_be_reset_from_general(self):
+        self.set_topic(42)
+        bot.handle_message(self.conn, self.message("/topic"))
+        self.assertIsNone(bot.selected_topic(self.conn))
+
+    def test_questions_go_to_topic(self):
+        self.set_topic(42)
+        self.ask()
+        self.assertEqual(42, self.threads[0])
+        self.assertEqual(42, bot.active_round(self.conn)["thread"])
+
+    def test_other_topics_are_ignored(self):
+        self.set_topic(42)
+        bot.handle_message(self.conn, self.message("/help", thread=7))
+        bot.handle_message(self.conn, self.message("привет", thread=7))
+        self.assertEqual([], self.sent)
+
+    def test_general_chat_when_topic_unset(self):
+        self.ask()
+        self.assertIsNone(self.threads[0])
+        self.assertIsNone(bot.active_round(self.conn)["thread"])
+
+    def test_reveal_uses_round_topic_after_switch(self):
+        self.set_topic(42)
+        row, _ = self.ask()
+        self.set_topic(7)               # /topic из другой темы переключает
+        self.conn.execute("UPDATE rounds SET deadline=? WHERE id=?",
+                          (time.time() - 1, row["id"]))
+        self.conn.commit()
+        bot.tick(self.conn, datetime.now(bot.TZ_UFA))
+        index = next(i for i, text in enumerate(self.sent) if text.startswith("Ответ:"))
+        self.assertEqual(42, self.threads[index])
+
+    def test_non_admin_cannot_set_topic(self):
+        bot.is_chat_admin = lambda msg: False
+        bot.handle_message(self.conn, self.message("/topic", thread=42))
+        self.assertIsNone(bot.selected_topic(self.conn))
         self.assertEqual([], self.sent)
 
 
