@@ -103,8 +103,15 @@ cp deploy/data/quizbot.db ./quizbot-backup.db
 Обновление — когда в GHCR появился новый `:latest`:
 
 ```bash
-podman-compose -p quizbot pull && podman-compose -p quizbot up -d
+cd deploy
+podman-compose -p quizbot pull
+podman-compose -p quizbot down
+podman-compose -p quizbot up -d
 ```
+
+`up -d` без `down` новый образ не подхватит: у контейнера фиксированное имя
+(`container_name: quizbot`), и podman-compose отвечает «container name is already
+in use». `down` удаляет только контейнер — каталог `data/` остаётся на месте.
 
 Ярлык `io.containers.autoupdate: registry` действует только для `podman auto-update`
 с контейнерами из systemd-юнитов (Quadlet); при запуске через `podman-compose`
@@ -192,7 +199,9 @@ podman run -d --name quizbot --restart=always \
 ```
 
 Обновление = новый push в `master` → Actions пересобирает `:latest` → на хосте
-`podman pull … && podman restart quizbot` (или systemd-юнит с `--new`).
+`podman pull …`, затем контейнер нужно пересоздать: `podman rm -f quizbot` и снова
+`podman run` командой выше (или `podman run --replace`). `podman restart` оставит
+старый образ.
 
 ## Запуск без контейнера (supervisor)
 
