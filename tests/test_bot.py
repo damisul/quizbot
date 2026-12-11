@@ -6,16 +6,19 @@ import itertools
 import json
 import os
 import signal
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from datetime import datetime
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot  # noqa: E402
+import packs  # noqa: E402
 
 CHAT = -100123
 
@@ -460,6 +463,167 @@ class SchemaTest(unittest.TestCase):
         finally:
             bot.DB_PATH = saved
         self.assertEqual({"rounds", "state", "daily"}, tables - {"sqlite_sequence"})
+
+
+class PackStoreTest(unittest.TestCase):
+    """Каталог паков: список, загрузка, битые файлы, метки сложности."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = packs.PackStore(Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_pack(self, pack_id=7):
+        data = {
+            "pack": {"id": pack_id, "title": "Тестовый пак", "truedl": 3.0,
+                     "difficulty": "лёгкий"},
+            "questions": [{"id": f"gq{pack_id}1", "question": "?", "answer": "Ответ",
+                           "aliases": []}],
+        }
+        (Path(self.tmp.name) / f"{pack_id}.json").write_text(
+            json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def test_lists_and_loads(self):
+        self.write_pack()
+        items = self.store.list()
+        self.assertEqual([7], [item["id"] for item in items])
+        self.assertEqual(1, items[0]["count"])
+        self.assertEqual("Ответ", self.store.get(7).get("gq71")["answer"])
+        self.assertIsNone(self.store.get(99))
+
+    def test_ignores_broken_files(self):
+        (Path(self.tmp.name) / "8.json").write_text("{oops", encoding="utf-8")
+        self.assertEqual([], self.store.list())
+        self.assertIsNone(self.store.get(8))
+
+    def test_difficulty_label(self):
+        self.assertEqual("лёгкий", packs.difficulty_label(5.0))
+        self.assertEqual("средний", packs.difficulty_label(5.1))
+        self.assertEqual("средний", packs.difficulty_label(7.0))
+        self.assertEqual("сложный", packs.difficulty_label(7.1))
+        self.assertEqual("—", packs.difficulty_label(None))
+
+
+class PackCommandTest(BotTest):
+    """Админ выбирает пак: список, переключение, раунд помнит свой пак."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_packs = (bot.PACKS_DIR, bot._pack_store)
+        self.tmp = tempfile.TemporaryDirectory()
+        bot.PACKS_DIR = Path(self.tmp.name)
+        bot._pack_store = packs.PackStore(bot.PACKS_DIR)
+        data = {
+            "pack": {"id": 7, "title": "Тестовый пак", "truedl": 3.0, "difficulty": "лёгкий"},
+            "questions": [{"id": "gq71", "question": "Вопрос из пака?", "answer": "Пак",
+                           "aliases": [], "comment": "пояснение", "author": "Автор пака"}],
+        }
+        (bot.PACKS_DIR / "7.json").write_text(
+            json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        bot.PACKS_DIR, bot._pack_store = self._saved_packs
+        super().tearDown()
+
+    def test_list_shows_packs(self):
+        bot.handle_message(self.conn, self.message("/pack"))
+        self.assertTrue(any("7 · Тестовый пак · лёгкий" in text for text in self.sent))
+
+    def test_select_switches_and_round_remembers_pack(self):
+        bot.handle_message(self.conn, self.message("/pack 7"))
+        row = bot.active_round(self.conn)
+        self.assertEqual(7, row["pack"])
+        self.assertEqual("Вопрос из пака?", bot.question_for_round(row)["question"])
+        bot.handle_message(self.conn, self.message("/pack main"))
+        self.assertIsNone(bot.selected_pack(self.conn))
+        self.assertEqual("Вопрос из пака?", bot.question_for_round(row)["question"])
+        new_row = bot.active_round(self.conn)
+        self.assertIsNone(new_row["pack"])
+        self.assertIsNotNone(bot.question_base().get(new_row["qid"]))
+
+    def test_unknown_pack_is_reported(self):
+        bot.handle_message(self.conn, self.message("/pack 999"))
+        self.assertTrue(any("999" in text for text in self.sent))
+
+    def test_non_admin_is_silent(self):
+        bot.is_chat_admin = lambda msg: False
+        bot.handle_message(self.conn, self.message("/pack 7"))
+        self.assertEqual([], self.sent)
+
+
+class SchemaUpgradeTest(unittest.TestCase):
+    """Старая база без колонки pack догоняется на месте."""
+
+    def test_pack_column_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE rounds (id INTEGER PRIMARY KEY AUTOINCREMENT, qid TEXT NOT NULL, "
+                "chat_id INTEGER NOT NULL, message_id INTEGER, started_at REAL NOT NULL, "
+                "deadline REAL, closed INTEGER DEFAULT 0, winner_id INTEGER, winner_name TEXT)")
+            conn.commit()
+            conn.close()
+            saved = bot.DB_PATH
+            bot.DB_PATH = path
+            try:
+                conn = bot.db()
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(rounds)")}
+                conn.close()
+            finally:
+                bot.DB_PATH = saved
+        self.assertIn("pack", columns)
+
+
+class ConverterTest(unittest.TestCase):
+    """Конвертация страницы gotquestions: поля, алиасы, отбраковка, лицензии."""
+
+    @classmethod
+    def setUpClass(cls):
+        tools = Path(__file__).resolve().parent.parent / "tools"
+        sys.path.insert(0, str(tools))
+        import gotquestions  # noqa: PLC0415
+        cls.g = gotquestions
+        cls.html = (Path(__file__).resolve().parent / "fixtures" / "pack_page.html").read_text(
+            encoding="utf-8")
+
+    def test_parses_header_and_questions(self):
+        pack = self.g.parse_pack(self.html)
+        self.assertEqual("Тестовый пак", pack["title"])
+        self.assertEqual(["Александр Печеный", "Иван Тестов"], pack["editors"])
+        self.assertEqual(5.5, pack["truedl"])
+        self.assertEqual(3, len(pack["questions"]))
+
+    def test_converts_and_filters(self):
+        pack = self.g.parse_pack(self.html)
+        licenses = {"Автор Один": "CC BY-NC-SA 4.0"}
+        seen, kept, reasons = set(), [], []
+        for item in pack["questions"]:
+            license_name = self.g.license_of(item.get("author", ""), licenses)
+            if license_name not in self.g.ALLOWED_LICENSES:
+                reasons.append("лицензия")
+                continue
+            question, why = self.g.convert_question(item, seen, 6, license_name)
+            if question:
+                kept.append(question)
+            else:
+                reasons.append(why)
+        self.assertEqual(1, len(kept))
+        self.assertEqual("Ответ раз", kept[0]["answer"])
+        self.assertEqual(["Ответ два", "Ответ три"], kept[0]["aliases"])
+        self.assertEqual("Автор Один", kept[0]["author"])
+        self.assertEqual("CC BY-NC-SA 4.0", kept[0]["license"])
+        self.assertIn("раздатка", reasons)
+        self.assertIn("длинный ответ", reasons)
+
+    def test_license_rules(self):
+        licenses = {"Дмитрий Жарков": "Мозговорот"}
+        self.assertTrue(self.g.license_reason(["Дмитрий Жарков"], licenses))
+        self.assertEqual("", self.g.license_reason(["Александр Печеный"], licenses))
+        self.assertEqual("CC BY-NC-ND 4.0", self.g.license_of("Неизвестный", licenses))
 
 
 if __name__ == "__main__":

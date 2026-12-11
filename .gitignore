@@ -7,10 +7,17 @@ deploy/data/
 *.log
 selftest-run.log
 
+# паки вопросов и временные файлы импортёра
+packs/
+tmp/
+
 # python
 __pycache__/
 *.pyc
 .venv/
+
+# локальные настройки Qwen Code
+.qwen/
 
 # редакторы / OS
 .idea/

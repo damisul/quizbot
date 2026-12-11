@@ -27,11 +27,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import matching
+from packs import PackStore
 from questions import QuestionBase
 
 BASE = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("QUIZBOT_DB") or (BASE / "quizbot.db"))
 QUESTIONS_PATH = Path(os.environ.get("QUIZBOT_QUESTIONS") or (BASE / "questions.json"))
+PACKS_DIR = Path(os.environ.get("QUIZBOT_PACKS") or (BASE / "packs"))
 
 TZ_UFA = timezone(timedelta(hours=5))
 
@@ -124,6 +126,10 @@ def db() -> sqlite3.Connection:
         );
         """
     )
+    # аддитивный апгрейд: старые базы получают колонку пака на месте
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(rounds)")}
+    if "pack" not in columns:
+        conn.execute("ALTER TABLE rounds ADD COLUMN pack INTEGER")
     conn.commit()
     return conn
 
@@ -226,6 +232,7 @@ def display_name(msg: dict) -> str:
 # ---- вопросы ---------------------------------------------------------------
 
 _question_base: QuestionBase | None = None
+_pack_store = PackStore(PACKS_DIR)
 
 
 def question_base() -> QuestionBase:
@@ -236,9 +243,38 @@ def question_base() -> QuestionBase:
     return _question_base
 
 
+def selected_pack(conn) -> int | None:
+    """Выбранный админом пак; None — встроенная база."""
+    pack_id = state_get(conn, "pack")
+    return int(pack_id) if pack_id is not None else None
+
+
+def base_for_pack(pack_id: int | None) -> QuestionBase | None:
+    """База пака; для None — встроенная, для пропавшего пака — None."""
+    return question_base() if pack_id is None else _pack_store.get(pack_id)
+
+
+def question_for_round(row) -> dict | None:
+    """Вопрос раунда: ищем в его паке, иначе во встроенной базе (pack=NULL)."""
+    base = base_for_pack(row["pack"])
+    if base is not None:
+        question = base.get(row["qid"])
+        if question:
+            return question
+    return question_base().get(row["qid"])
+
+
+def question_suffix(question: dict) -> str:
+    """Комментарий и автор вопроса — то, что дописывается после ответа."""
+    parts = [question["comment"]] if question.get("comment") else []
+    if question.get("author"):
+        parts.append(f"Автор: {question['author']}")
+    return "".join(f"\n\n{part}" for part in parts)
+
+
 def pick_question(conn) -> dict | None:
     """Вопрос, которого ещё не было; когда круг кончился — начинаем заново."""
-    base = question_base()
+    base = base_for_pack(selected_pack(conn)) or question_base()
     used = set(state_get(conn, "used", []))
     question = base.pick(used)
     if question is None and used:
@@ -265,6 +301,10 @@ def ask_question(conn) -> bool:
     with ASK_LOCK:
         if active_round(conn):
             return False
+        pack_id = selected_pack(conn)
+        if pack_id is not None and _pack_store.get(pack_id) is None:
+            state_set(conn, "pack", None)   # файл пака пропал — работаем от базы
+            pack_id = None
         question = pick_question(conn)
         if not question:
             return False
@@ -275,8 +315,9 @@ def ask_question(conn) -> bool:
         state_set(conn, "used", sorted(used | {question["id"]}))
         now = time.time()
         conn.execute(
-            "INSERT INTO rounds(qid, chat_id, message_id, started_at, deadline) VALUES(?,?,?,?,?)",
-            (question["id"], CHAT_ID, message_id, now, now + ANSWER_WINDOW),
+            "INSERT INTO rounds(qid, chat_id, message_id, started_at, deadline, pack) "
+            "VALUES(?,?,?,?,?,?)",
+            (question["id"], CHAT_ID, message_id, now, now + ANSWER_WINDOW, pack_id),
         )
         conn.commit()
         print(f"[{datetime.now(TZ_UFA):%H:%M}] вопрос {question['id']} отправлен (msg {message_id})",
@@ -286,7 +327,7 @@ def ask_question(conn) -> bool:
 
 def close_round(conn, row, reveal: bool = True, intro: str = "Ответ:") -> bool:
     """Закрыть раунд. Возвращает False, если его уже закрыл другой поток."""
-    question = question_base().get(row["qid"])
+    question = question_for_round(row)
     closed = conn.execute("UPDATE rounds SET closed=1 WHERE id=? AND closed=0", (row["id"],)).rowcount
     conn.commit()
     if not closed:
@@ -294,8 +335,8 @@ def close_round(conn, row, reveal: bool = True, intro: str = "Ответ:") -> b
     if not question:
         return True
     if reveal:
-        comment = f"\n\n{question['comment']}" if question.get("comment") else ""
-        send(f"{intro} {question['answer']}.{comment}", reply_to=row["message_id"])
+        send(f"{intro} {question['answer']}.{question_suffix(question)}",
+             reply_to=row["message_id"])
     return True
 
 
@@ -373,7 +414,8 @@ HELP_TEXT = (
     "/resume — снять паузу\n"
     "/stop — остановить бота\n"
     "/start — запустить снова\n"
-    "/next — закрыть вопрос с ответом и задать другой"
+    "/next — закрыть вопрос с ответом и задать другой\n"
+    "/pack — список паков и выбор пака"
 )
 
 ADMIN_COMMANDS = [
@@ -384,6 +426,7 @@ ADMIN_COMMANDS = [
     {"command": "stop", "description": "Остановить бота"},
     {"command": "start", "description": "Запустить бота снова"},
     {"command": "next", "description": "Закрыть вопрос с ответом и задать другой"},
+    {"command": "pack", "description": "Список паков и выбор пака"},
 ]
 PUBLIC_COMMANDS = [
     {"command": "top", "description": "Счёт за сегодня"},
@@ -432,6 +475,10 @@ def handle_command(conn, msg: dict, text: str) -> None:
 
     if command in ("/stop", "/pause", "/resume", "/start", "/next", "/дальше"):
         handle_admin_command(conn, msg, command)
+        return
+
+    if command == "/pack":
+        handle_pack_command(conn, msg, text)
         return
 
     if command in ("/help", "/start"):
@@ -497,6 +544,61 @@ def handle_admin_command(conn, msg: dict, command: str) -> None:
             send(f"▶️ Запущен. Вопросы — в окне {window_text()}.")
 
 
+PACK_LIST_LIMIT = 40
+
+
+def pack_list_text(packs: list[dict], current: int | None) -> str:
+    """Список паков для чата: номер, название, сложность, число вопросов."""
+    if not packs:
+        return (f"Паков нет. Положите файлы <id>.json в {PACKS_DIR} "
+                "и выберите пак командой /pack <номер>.")
+    lines = ["📦 Паки вопросов:"]
+    for pack in packs[:PACK_LIST_LIMIT]:
+        truedl = "—" if pack["truedl"] is None else f"{pack['truedl']:.1f}"
+        mark = " ← выбран" if pack["id"] == current else ""
+        lines.append(f"{pack['id']} · {pack['title']} · {pack['difficulty']} "
+                     f"(TrueDL {truedl}) · {pack['count']} вопр.{mark}")
+    if len(packs) > PACK_LIST_LIMIT:
+        lines.append(f"…и ещё {len(packs) - PACK_LIST_LIMIT}")
+    if current is None:
+        lines.append("\nСейчас вопросы из встроенной базы.")
+    lines.append("Выбрать: /pack <номер>, вернуться к базе: /pack main.")
+    return "\n".join(lines)
+
+
+def handle_pack_command(conn, msg: dict, text: str) -> None:
+    """Паки: /pack — список, /pack <id> — выбрать, /pack main — встроенная база."""
+    if not is_chat_admin(msg):
+        return
+    args = text.split()[1:]
+    if not args:
+        send(pack_list_text(_pack_store.list(), selected_pack(conn)))
+        return
+
+    target = args[0].casefold()
+    if target in ("main", "base", "база", "основная"):
+        pack_id = None
+    elif target.isdigit():
+        pack_id = int(target)
+        if _pack_store.get(pack_id) is None:
+            send(f"Пак {pack_id} не найден в {PACKS_DIR}.")
+            return
+    else:
+        send("Выберите пак: /pack <номер> или /pack main.")
+        return
+
+    state_set(conn, "pack", pack_id)
+    row = active_round(conn)
+    if row:
+        close_round(conn, row)                 # переключение сразу: старый закрываем
+    where = "встроенной базы" if pack_id is None else f"пака {pack_id}"
+    if is_stopped(conn) or paused_until(conn) or not can_ask(datetime.now(TZ_UFA)):
+        send(f"Дальше буду задавать вопросы из {where}.")
+        return
+    if not ask_question(conn):
+        send(f"Переключился на вопросы из {where}, но сейчас вопрос не задан.")
+
+
 def handle_answer(conn, msg: dict, text: str) -> None:
     """Ответ засчитывается только реплаем на сообщение с текущим вопросом."""
     row = active_round(conn)
@@ -514,7 +616,7 @@ def handle_answer(conn, msg: dict, text: str) -> None:
         return
     _last_answer_ts[uid] = now
 
-    question = question_base().get(row["qid"])
+    question = question_for_round(row)
     if not question:
         return
 
@@ -545,7 +647,7 @@ def accept_answer(conn, msg: dict, row, question: dict) -> None:
             (today, uid, name),
         )
         conn.commit()
-        comment = f"\n{question['comment']}" if question.get("comment") else ""
+        comment = question_suffix(question)
         send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
              reply_to=msg.get("message_id"))
         now_dt = datetime.now(TZ_UFA)
