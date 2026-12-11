@@ -40,6 +40,25 @@ class MatchingTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(bot.is_correct(text, self.sample))
 
+    def test_accepts_cyrillic_for_latin_answer(self):
+        latin = {"id": "t2", "question": "?", "answer": "Tabula Rasa", "aliases": []}
+        for text in ["Табула Раса", "табула раса", "Tabula Rasa", "tabula rasa"]:
+            with self.subTest(text=text):
+                self.assertTrue(bot.is_correct(text, latin))
+        self.assertFalse(bot.is_correct("Чистая доска", latin))
+
+    def test_accepts_cyrillic_for_latin_name(self):
+        abba = {"id": "t3", "question": "?", "answer": "ABBA", "aliases": []}
+        for text in ["Абба", "абба", "Abba"]:
+            with self.subTest(text=text):
+                self.assertTrue(bot.is_correct(text, abba))
+        self.assertFalse(bot.is_correct("Boney M", abba))
+
+    def test_accepts_latin_for_cyrillic_answer(self):
+        mks = {"id": "t4", "question": "?", "answer": "МКС", "aliases": []}
+        self.assertTrue(bot.is_correct("MKS", mks))
+        self.assertFalse(bot.is_correct("NASA", mks))
+
 
 class QuestionBaseTest(unittest.TestCase):
     """Инварианты базы вопросов."""

@@ -24,11 +24,16 @@ def _tokens(text: str) -> list[str]:
     return normalize(text).split()
 
 
+_CYR = re.compile(r"[а-яё]", re.IGNORECASE)
+
+
 def _token_match(a: str, b: str) -> bool:
     """Совпадение с поправкой на русскую морфологию: шоколадная/шоколадной."""
     if a == b:
         return True
-    if min(len(a), len(b)) >= 4 and a[:4] == b[:4]:
+    # срез первых букв — правило для русских словоформ; на латинице он ловит
+    # разные слова (черепаха/чёрная → cherepakha/chernaya), поэтому только кириллица
+    if _CYR.search(a) and _CYR.search(b) and min(len(a), len(b)) >= 4 and a[:4] == b[:4]:
         return True
     return False
 
@@ -46,27 +51,56 @@ def _covers(guess: list[str], want: list[str]) -> bool:
 
 _FILLERS = {"это", "ответ", "наверное", "кажется", "думаю", "этот", "эта", "был", "была"}
 
+# Кириллица → латиница в практической схеме: «Табула Раса» сверяется с Tabula Rasa,
+# «Абба» — с ABBA. Латиница при переводе остаётся как есть.
+_TRANSLIT = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+})
+
+
+def _translit(text: str) -> str:
+    """Латинская форма ответа: кириллица транслитерируется, латиница не меняется."""
+    return normalize(text).translate(_TRANSLIT)
+
+
+def _matches(got: str, want: str, fuzzy: float, allow_tail: bool = True) -> bool:
+    """Совпадает ли догадка с вариантом ответа (обе строки уже нормализованы)."""
+    got_tokens = [t for t in got.split() if t not in _FILLERS]
+    want_tokens = want.split()
+    if _covers(got_tokens, want_tokens) and len(got_tokens) <= len(want_tokens) + 4:
+        return True
+    if len(want) >= 4 and re.search(rf"(^|\s){re.escape(want)}($|\s)", got):
+        return True
+    if difflib.SequenceMatcher(None, got, want).ratio() >= fuzzy:
+        return True
+    if not allow_tail:
+        return False
+    # опечатка/лишние вводные слова: сравниваем хвост фразы
+    for i in range(1, min(4, len(got_tokens))):
+        if difflib.SequenceMatcher(None, " ".join(got_tokens[i:]), want).ratio() >= fuzzy:
+            return True
+    return False
+
 
 def is_correct(answer_text: str, question: dict, fuzzy: float = 0.88) -> bool:
-    """Считается ли ответ верным: по словам, подстрокой или с опечаткой."""
+    """Считается ли ответ верным: по словам, подстрокой, с опечаткой или транслитом."""
     got = normalize(answer_text)
     if not got:
         return False
-    got_tokens = [t for t in got.split() if t not in _FILLERS]
     variants = [question["answer"]] + question.get("aliases", [])
     for variant in variants:
         want = normalize(variant)
         if not want:
             continue
-        want_tokens = want.split()
-        if _covers(got_tokens, want_tokens) and len(got_tokens) <= len(want_tokens) + 4:
+        forms = [(got, want, True)]
+        # транслит нужен только когда ответ и догадка в разных алфавитах; хвостовое
+        # правило прощает лишние слова и на транслите ловит чужие смыслы (Парки/Linkin Park)
+        if bool(_CYR.search(got)) != bool(_CYR.search(want)):
+            forms.append((_translit(got), _translit(want), False))
+        if any(_matches(g, w, fuzzy, allow_tail) for g, w, allow_tail in forms):
             return True
-        if len(want) >= 4 and re.search(rf"(^|\s){re.escape(want)}($|\s)", got):
-            return True
-        if difflib.SequenceMatcher(None, got, want).ratio() >= fuzzy:
-            return True
-        # опечатка/лишние вводные слова: сравниваем хвост фразы
-        for i in range(1, min(4, len(got_tokens))):
-            if difflib.SequenceMatcher(None, " ".join(got_tokens[i:]), want).ratio() >= fuzzy:
-                return True
     return False
