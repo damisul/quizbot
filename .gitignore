@@ -3,6 +3,7 @@
 deploy/quizbot.env
 *.db
 *.db-journal
+deploy/data/
 *.log
 selftest-run.log
 

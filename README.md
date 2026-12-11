@@ -69,9 +69,11 @@ python3 bot.py --set-commands
 Комплект для сервера лежит в `deploy/`; собирать образ на хосте не нужно.
 
 - `deploy/compose.yaml` — запуск опубликованного `ghcr.io/damisul/quizbot:latest`
-  (образ собирает GitHub Actions, см. раздел про GHCR): long polling, том
-  `quizbot-data` на `/data`, healthcheck по SQLite, `restart: unless-stopped`,
-  ротация логов json-file (10 МБ × 3), запуск от непривилегированного uid из образа.
+  (образ собирает GitHub Actions, см. раздел про GHCR): long polling, каталог
+  `data/` рядом с `compose.yaml` смонтирован в `/data` (bind-mount с `:U`, так
+  что владелец приводится к uid из образа), healthcheck по SQLite,
+  `restart: unless-stopped`, ротация логов json-file (10 МБ × 3), запуск от
+  непривилегированного uid из образа.
 - `deploy/quizbot.env.example` — шаблон файла переменных с описанием каждой
   настройки. Блока `environment:` в `compose.yaml` нет, поэтому значения из
   env-файла ничем не перекрываются: окно рассылки и прочие параметры берутся
@@ -84,10 +86,18 @@ podman-compose -p quizbot up -d
 podman logs -f quizbot
 ```
 
-`-p quizbot` фиксирует имя проекта. Без него podman-compose возьмёт имя каталога
-(`deploy`) и заведёт отдельный том `deploy_quizbot-data`: если бот раньше работал
-из корневого `compose.yaml`, база и счёт начнутся заново. Контейнер с тем же
-именем нужно предварительно остановить — `podman-compose down` в корне репозитория.
+База — `deploy/data/quizbot.db`; каталог `data/` создаётся при первом запуске
+(его нет в git). Перенести существующую базу можно, просто положив файл в
+`deploy/data/quizbot.db` до первого запуска — `:U` на старте выставит владельца.
+Резервная копия — копия этого файла:
+
+```bash
+cp deploy/data/quizbot.db ./quizbot-backup.db
+```
+
+`-p quizbot` фиксирует имя проекта, но данные от него не зависят: они лежат в
+`deploy/data`. Контейнер с именем `quizbot` нужно предварительно остановить, если
+он уже запущен из корневого `compose.yaml`: `podman-compose down` в корне репозитория.
 
 Обновление — когда в GHCR появился новый `:latest`:
 
