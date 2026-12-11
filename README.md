@@ -82,6 +82,8 @@ python3 bot.py --set-commands
   настройки. Блока `environment:` в `compose.yaml` нет, поэтому значения из
   env-файла ничем не перекрываются: окно рассылки и прочие параметры берутся
   ровно оттуда.
+- `deploy/update_bot.sh` — обновление на сервере: новый образ, пересоздание
+  контейнера и уборка прежних образов quizbot (см. «Обновление» ниже).
 
 ```bash
 cd deploy
@@ -103,12 +105,18 @@ cp deploy/data/quizbot.db ./quizbot-backup.db
 `deploy/data`. Контейнер с именем `quizbot` нужно предварительно остановить, если
 он уже запущен из корневого `compose.yaml`: `podman-compose down` в корне репозитория.
 
-Обновление — когда в GHCR появился новый `:latest`:
+Обновление — когда в GHCR появился новый `:latest`, — скриптом `update_bot.sh`:
 
 ```bash
 cd deploy
-podman-compose -p quizbot pull && podman-compose -p quizbot down && podman-compose -p quizbot up -d
+./update_bot.sh
 ```
+
+Скрипт делает `pull` → `down` → `up -d`, ждёт, пока контейнер станет `healthy`,
+и удаляет прежние образы quizbot (ищет их по метке
+`org.opencontainers.image.source`), оставляя только образ работающего контейнера.
+Если контейнер не поднялся, он показывает хвост лога и выходит с ошибкой, а старый
+образ остаётся на месте.
 
 `up -d` без `down` новый образ не подхватит: у контейнера фиксированное имя
 (`container_name: quizbot`), и podman-compose отвечает «container name is already
@@ -298,9 +306,9 @@ python3 bot.py --ask         # отправить один вопрос в гр�
   фильтрация, лицензии).
 - `packs/` — скачанные паки (в git не попадают).
 - `Dockerfile`, `.dockerignore`, `compose.yaml` — сборка образа и локальный запуск.
-- `deploy/compose.yaml`, `deploy/quizbot.env.example` — комплект для прода
-  (раздел «Прод: `deploy/`»); сам `deploy/quizbot.env` с токеном в репозиторий
-  не попадает.
+- `deploy/compose.yaml`, `deploy/quizbot.env.example`, `deploy/update_bot.sh` —
+  комплект для прода (раздел «Прод: `deploy/`»); сам `deploy/quizbot.env` с токеном
+  в репозиторий не попадает.
 - `.env` — токен и настройки (права 600, в образ не попадает).
 - `quizbot.db` — SQLite: раунды, счёт, offset апдейтов, использованные вопросы.
 
