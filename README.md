@@ -104,9 +104,7 @@ cp deploy/data/quizbot.db ./quizbot-backup.db
 
 ```bash
 cd deploy
-podman-compose -p quizbot pull
-podman-compose -p quizbot down
-podman-compose -p quizbot up -d
+podman-compose -p quizbot pull && podman-compose -p quizbot down && podman-compose -p quizbot up -d
 ```
 
 `up -d` без `down` новый образ не подхватит: у контейнера фиксированное имя
