@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 
 _PUNCT = re.compile(r"[^\w\s]+", re.UNICODE)
 _WS = re.compile(r"\s+")
 
 
 def normalize(text: str) -> str:
-    """Нижний регистр, ё→е, без пунктуации и лишних пробелов."""
+    """Нижний регистр, ё→е, без ударений, пунктуации и лишних пробелов."""
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
     text = text.casefold().replace("ё", "е")
     text = _PUNCT.sub(" ", text)
     return _WS.sub(" ", text).strip()
@@ -51,6 +53,10 @@ def _covers(guess: list[str], want: list[str]) -> bool:
 
 _FILLERS = {"это", "ответ", "наверное", "кажется", "думаю", "этот", "эта", "был", "была"}
 
+# предлог в начале ответа игрок часто опускает: «в Брюсселе» ≈ «Брюссель»
+_PREPS = {"в", "во", "на", "с", "со", "из", "от", "о", "об", "обо", "по", "к", "ко",
+          "у", "при", "для", "за", "под", "над", "до", "без", "про", "через"}
+
 # Кириллица → латиница в практической схеме: «Табула Раса» сверяется с Tabula Rasa,
 # «Абба» — с ABBA. Латиница при переводе остаётся как есть.
 _TRANSLIT = str.maketrans({
@@ -86,6 +92,14 @@ def _matches(got: str, want: str, fuzzy: float, allow_tail: bool = True) -> bool
     return False
 
 
+def _answer_forms(want: str) -> list[str]:
+    """Ответ и он же без ведущего предлога, если предлог не в счёт."""
+    tokens = want.split()
+    if len(tokens) > 1 and tokens[0] in _PREPS:
+        return [want, " ".join(tokens[1:])]
+    return [want]
+
+
 def is_correct(answer_text: str, question: dict, fuzzy: float = 0.88) -> bool:
     """Считается ли ответ верным: по словам, подстрокой, с опечаткой или транслитом."""
     got = normalize(answer_text)
@@ -96,11 +110,12 @@ def is_correct(answer_text: str, question: dict, fuzzy: float = 0.88) -> bool:
         want = normalize(variant)
         if not want:
             continue
-        forms = [(got, want, True)]
-        # транслит нужен только когда ответ и догадка в разных алфавитах; хвостовое
-        # правило прощает лишние слова и на транслите ловит чужие смыслы (Парки/Linkin Park)
-        if bool(_CYR.search(got)) != bool(_CYR.search(want)):
-            forms.append((_translit(got), _translit(want), False))
-        if any(_matches(g, w, fuzzy, allow_tail) for g, w, allow_tail in forms):
-            return True
+        for target in _answer_forms(want):
+            forms = [(got, target, True)]
+            # транслит нужен только когда ответ и догадка в разных алфавитах; хвостовое
+            # правило прощает лишние слова и на транслите ловит чужие смыслы (Парки/Linkin Park)
+            if bool(_CYR.search(got)) != bool(_CYR.search(target)):
+                forms.append((_translit(got), _translit(target), False))
+            if any(_matches(g, w, fuzzy, allow_tail) for g, w, allow_tail in forms):
+                return True
     return False

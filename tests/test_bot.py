@@ -62,6 +62,19 @@ class MatchingTest(unittest.TestCase):
         self.assertTrue(bot.is_correct("MKS", mks))
         self.assertFalse(bot.is_correct("NASA", mks))
 
+    def test_ignores_stress_marks(self):
+        stressed = {"id": "t5", "question": "?", "answer": "Терме́н", "aliases": []}
+        for text in ["Термен", "термен", "Терме́н"]:
+            with self.subTest(text=text):
+                self.assertTrue(bot.is_correct(text, stressed))
+
+    def test_accepts_answer_without_leading_preposition(self):
+        place = {"id": "t6", "question": "?", "answer": "в Брюсселе", "aliases": []}
+        for text in ["Брюссель", "брюсселе", "в Брюсселе"]:
+            with self.subTest(text=text):
+                self.assertTrue(bot.is_correct(text, place))
+        self.assertFalse(bot.is_correct("Антверпен", place))
+
 
 class QuestionBaseTest(unittest.TestCase):
     """Инварианты базы вопросов."""
@@ -719,6 +732,63 @@ class ConverterTest(unittest.TestCase):
         self.assertTrue(self.g.license_reason(["Дмитрий Жарков"], licenses))
         self.assertEqual("", self.g.license_reason(["Александр Печеный"], licenses))
         self.assertEqual("CC BY-NC-ND 4.0", self.g.license_of("Неизвестный", licenses))
+
+    def test_expands_site_answer_markup(self):
+        cases = {
+            "Статуя Зевса [Олимпийского]": ("Статуя Зевса", ["Статуя Зевса Олимпийского"]),
+            "[Иоганн] Штраус": ("Штраус", ["Иоганн Штраус"]),
+            "[трусливый/смелый] Лев": ("трусливый Лев", ["смелый Лев"]),
+            "гару́спик[ом]": ("гаруспик", ["гаруспиком"]),
+            "Терме́н": ("Термен", []),
+            "1. стропила": ("стропила", []),
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, self.g.expand_answer(raw))
+
+    def test_optional_part_is_dropped_from_core(self):
+        core, aliases = self.g.expand_answer("С [городскими] легендами")
+        self.assertEqual("С легендами", core)
+        self.assertIn("С городскими легендами", aliases)
+
+    def test_judge_instructions_are_not_aliases(self):
+        for instruction in ["по смыслу", "по фамилии без уточнений",
+                            "синонимичные ответы", "в любом порядке"]:
+            with self.subTest(instruction=instruction):
+                self.assertEqual([], self.g.split_aliases(instruction, "Ответ"))
+        self.assertEqual("снимает", self.g.split_aliases("снимает [его]", "фотографирует")[0])
+
+    def test_review_drops_and_adds_aliases(self):
+        self.assertIsNone(self.g.apply_review(
+            {"id": "gq1", "answer": "Ответ", "aliases": []},
+            {"gq1": {"drop": "тест"}}))
+        question = self.g.apply_review(
+            {"id": "gq2", "answer": "Ответ", "aliases": ["Ответ два"]},
+            {"gq2": {"aliases": ["Ответ три", "Ответ два"]}})
+        self.assertEqual(["Ответ два", "Ответ три"], question["aliases"])
+
+
+class PackAnswerTest(unittest.TestCase):
+    """Ответы паков: без разметки сайта, алиасы — не инструкции жюри."""
+
+    @classmethod
+    def setUpClass(cls):
+        tools = Path(__file__).resolve().parent.parent / "tools"
+        sys.path.insert(0, str(tools))
+        import gotquestions  # noqa: PLC0415
+        cls.g = gotquestions
+        cls.questions = [question for path in sorted(bot.PACKS_DIR.glob("*.json"))
+                         for question in json.loads(path.read_text(encoding="utf-8"))["questions"]]
+
+    def test_answer_markup_is_expanded_and_typeable(self):
+        if not self.questions:
+            self.skipTest("паки не скачаны")
+        for question in self.questions:
+            with self.subTest(qid=question["id"]):
+                self.assertNotRegex(question["answer"], r"[\[\]\u0301]")
+                self.assertTrue(bot.is_correct(question["answer"], question))
+                for alias in question.get("aliases", []):
+                    self.assertFalse(self.g._JUDGE.search(alias), alias)
 
 
 if __name__ == "__main__":

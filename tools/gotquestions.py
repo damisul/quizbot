@@ -18,6 +18,7 @@ import json
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -196,22 +197,124 @@ def parse_pack(html: str) -> dict:
     return {"title": title, "editors": editors, "truedl": truedl, "questions": questions}
 
 
+# Разметка ответа на сайте: [X] — необязательная часть, [a/b] — обязательная
+# с альтернативами, combining accent — ударение. В answer она попадать не должна:
+# сверка не поймёт «[трусливый/смелый] Лев» и потребует все слова разом.
+_BRACKET = re.compile(r"\[([^\[\]]*)\]")
+_ANY = re.compile(r"^(?:любой|любая|любое|любые|любого|любую|любых)\s+", re.IGNORECASE)
+# «Зачет» нередко содержит инструкцию жюри, а не ответ — такие строки не алиасы
+_JUDGE = re.compile(
+    r"(по смыслу|по фамилии|по слову|по упоминанию|синоним|описательн|"
+    r"без неверных уточнений|с незначительн|ответы? с указанием|"
+    r"обязательным упоминанием|не засчитыва|засчитыва|достаточно|"
+    r"в любом порядке|в произвольной|в этом порядке|в любой форме|вместо просто)",
+    re.IGNORECASE,
+)
+
+
 def clean_answer(value: str) -> str:
-    return re.sub(r"\s+", " ", value or "").strip().strip(".")
+    """Ударения, лишние пробелы, нумерация списка и висящая пунктуация — прочь."""
+    value = "".join(ch for ch in value or "" if not unicodedata.combining(ch))
+    value = re.sub(r"\s+", " ", value)
+    value = re.sub(r"«\s+", "«", value)
+    value = re.sub(r"\s+([,;:.!?»])", r"\1", value)
+    value = re.sub(r"(?<!\S)\d+[.)]\s+", "", value)
+    return value.strip().strip(" .,:;")
+
+
+def _expand(text: str) -> list[str]:
+    """Раскрыть одну пару скобок и рекурсивно остальные."""
+    match = _BRACKET.search(text)
+    if not match:
+        return [text]
+    head, tail = text[:match.start()], text[match.end():]
+    inner = match.group(1).strip()
+    options = [part.strip() for part in inner.split("/") if part.strip()]
+    if len(options) > 1:
+        # обязательная часть с альтернативами: каждая — отдельный вариант ответа
+        stems = [head + option + tail for option in options]
+    else:
+        # необязательная часть: ядро — без неё, полная форма идёт в алиасы
+        stems = [head + " " + tail, head + inner + tail]
+    variants = []
+    for stem in stems:
+        variants.extend(_expand(stem))
+    return variants
+
+
+def expand_answer(value: str) -> tuple[str, list[str]]:
+    """Ответ с разметкой сайта → читаемое ядро и допустимые формы."""
+    variants = []
+    for candidate in _expand(clean_answer(value)):
+        for part in candidate.split("/"):
+            part = clean_answer(_ANY.sub("", part))
+            if part:
+                variants.append(part)
+    unique = []
+    seen = set()
+    for variant in variants:
+        key = normalize(variant)
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(variant)
+    if not unique:
+        return clean_answer(value), []
+    return unique[0], unique[1:]
 
 
 def split_aliases(value: str, answer: str) -> list[str]:
-    """«Зачет: А; Б и т.д.» → алиасы без пустых и повторов."""
+    """«Зачет: А; Б и т.д.» → алиасы; инструкции жюри отбрасываются."""
     aliases = []
+    seen = {normalize(answer)}
     for part in re.split(r";", value or ""):
-        part = re.sub(r"\s*и т\.?\s*д\.?$", "", part).strip()
-        part = clean_answer(part)
-        if not part or normalize(part) == normalize(answer):
+        part = re.sub(r"\s+", " ", part)
+        part = re.sub(r"\s*и т\.?\s*[дп]\.?$", "", part).strip()
+        if not part or _JUDGE.search(part):
             continue
-        if any(normalize(part) == normalize(existing) for existing in aliases):
-            continue
-        aliases.append(part)
+        core, extra = expand_answer(part)
+        for candidate in [core, *extra]:
+            if len(candidate.split()) > 6:  # описание, а не ответ
+                continue
+            key = normalize(candidate)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            aliases.append(candidate)
     return aliases
+
+
+def merge_aliases(answer: str, *groups: list[str]) -> list[str]:
+    """Алиасы из разных источников без повторов и совпадения с самим ответом."""
+    aliases = []
+    seen = {normalize(answer)}
+    for group in groups:
+        for candidate in group:
+            key = normalize(candidate)
+            if key and key not in seen:
+                seen.add(key)
+                aliases.append(candidate)
+    return aliases
+
+
+def load_review(path: Path) -> dict:
+    """Ручные решения по вопросам: `{"gq<id>": {"drop": причина}}` или с алиасами."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def apply_review(question: dict, review: dict) -> dict | None:
+    """Вопрос после ручного ревью: None — отсеян, иначе алиасы дополнены."""
+    note = review.get(question["id"]) or {}
+    if note.get("drop"):
+        return None
+    if note.get("aliases"):
+        question["aliases"] = merge_aliases(
+            question["answer"], question["aliases"], note["aliases"]
+        )
+    return question
 
 
 def convert_question(parsed: dict, seen: set[str], max_words: int,
@@ -222,7 +325,7 @@ def convert_question(parsed: dict, seen: set[str], max_words: int,
     text = re.sub(r"[ \t]+", " ", parsed["question"]).strip()
     if len(text) > MAX_QUESTION_CHARS:
         return None, "длинный текст"
-    answer = clean_answer(parsed.get("answer", ""))
+    answer, forms = expand_answer(parsed.get("answer", ""))
     if not answer:
         return None, "нет ответа"
     if len(answer.split()) > max_words:
@@ -232,11 +335,14 @@ def convert_question(parsed: dict, seen: set[str], max_words: int,
         return None, "дубль"
     seen.add(key)
     comment = re.sub(r"\s+", " ", parsed.get("comment", "")).strip()
+    forms = [form for form in forms if len(form.split()) <= max_words]
     return {
         "id": f"gq{parsed['id']}",
         "question": text,
         "answer": answer,
-        "aliases": split_aliases(parsed.get("zachet", ""), answer),
+        "aliases": merge_aliases(
+            answer, forms, split_aliases(parsed.get("zachet", ""), answer)
+        ),
         "comment": comment[:MAX_COMMENT_CHARS],
         "source": parsed.get("source", "").strip(),
         "author": parsed.get("author", "").strip(),
@@ -381,6 +487,7 @@ def cmd_pick(args) -> int:
 def cmd_fetch(args) -> int:
     packs_dir = Path(args.packs_dir)
     licenses = load_licenses()
+    review = load_review(args.review)
     seen = load_base_texts()
     totals = Counter()
     for pack_id in args.ids:
@@ -405,7 +512,11 @@ def cmd_fetch(args) -> int:
             question, why = convert_question(item, seen, args.max_answer_words,
                                              author_license)
             if question:
-                questions.append(question)
+                question = apply_review(question, review)
+                if question:
+                    questions.append(question)
+                    continue
+                skipped["отсеяно при ревью"] += 1
             else:
                 skipped[why] += 1
         truedl = parsed["truedl"]
@@ -459,6 +570,8 @@ def main(argv: list[str] | None = None) -> int:
     fetch.add_argument("ids", nargs="+", type=int, help="id паков из /pack/<id>")
     fetch.add_argument("--packs-dir", default=str(BASE / "packs"))
     fetch.add_argument("--max-answer-words", type=int, default=6)
+    fetch.add_argument("--review", default=str(BASE / "tools" / "pack_review.json"),
+                       help="ручные решения по вопросам: drop и алиасы по id")
     fetch.add_argument("--dry-run", action="store_true", help="только отчёт")
     fetch.set_defaults(func=cmd_fetch)
 
