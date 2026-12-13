@@ -416,7 +416,7 @@ class CommandsTest(BotTest):
     def test_menus_list_expected_commands(self):
         public = {c["command"] for c in bot.PUBLIC_COMMANDS}
         admin = {c["command"] for c in bot.ADMIN_COMMANDS}
-        self.assertEqual({"top", "help", "next"}, public)
+        self.assertEqual({"top", "help", "next", "resume"}, public)
         self.assertIn("next", admin)
         self.assertNotIn("skip", admin | public)
         self.assertNotIn("quiz", admin | public)
@@ -711,6 +711,81 @@ class PackExhaustionTest(BotTest):
         self.assertTrue(bot.ask_question(self.conn))
         self.assertEqual(1, len(bot.state_get(self.conn, "used", [])))
         self.assertIsNone(bot.exhausted_pack(self.conn))
+
+
+class SilentRoundsTest(BotTest):
+    """Три молчаливых вопроса подряд — авто-пауза; /resume доступен всем."""
+
+    def close_by_timeout(self, row):
+        self.conn.execute("UPDATE rounds SET deadline=? WHERE id=?",
+                          (time.time() - 1, row["id"]))
+        self.conn.commit()
+        return bot.tick(self.conn, datetime.now(bot.TZ_UFA))
+
+    def test_three_silent_rounds_pause_the_bot(self):
+        self.ask()
+        for _ in range(3):
+            row = bot.active_round(self.conn)
+            self.assertIsNotNone(row, "вопрос должен быть задан")
+            self.close_by_timeout(row)
+        self.assertTrue(bot.auto_paused(self.conn))
+        self.assertIsNone(bot.active_round(self.conn))
+        warnings = [text for text in self.sent if "приостанавливаю" in text]
+        self.assertEqual(1, len(warnings))
+        self.assertIn("/resume", warnings[0])
+        self.assertEqual("frozen", bot.tick(self.conn, datetime.now(bot.TZ_UFA)))
+
+    def test_command_resets_silent_streak(self):
+        bot.state_set(self.conn, "silent_rounds", 2)
+        row, _ = self.ask()
+        bot.handle_message(self.conn, self.message("/help", uid=5, name="игрок"))
+        self.assertEqual(0, bot.state_get(self.conn, "silent_rounds", 0))
+        self.close_by_timeout(row)
+        self.assertFalse(bot.auto_paused(self.conn))
+
+    def test_answer_attempt_resets_silent_streak(self):
+        bot.state_set(self.conn, "silent_rounds", 2)
+        row, _ = self.ask()
+        self.reply("заведомо неверно", row)          # попытка ответа, пусть и мимо
+        self.close_by_timeout(row)
+        self.assertFalse(bot.auto_paused(self.conn))
+
+    def test_resume_is_public_and_resumes_after_auto_pause(self):
+        bot.state_set(self.conn, "auto_paused", True)
+        bot.state_set(self.conn, "silent_rounds", 2)
+        bot.is_chat_admin = lambda msg: False
+        self.sent.clear()
+        bot.handle_message(self.conn, self.message("/resume", uid=9, name="игрок"))
+        self.assertFalse(bot.auto_paused(self.conn))
+        self.assertEqual(0, bot.state_get(self.conn, "silent_rounds", 0))
+        self.assertTrue(any("Игра продолжается" in text for text in self.sent))
+        self.assertIsNotNone(bot.active_round(self.conn))
+
+    def test_resume_while_running_does_not_start_a_question(self):
+        bot.is_chat_admin = lambda msg: False
+        self.sent.clear()
+        bot.handle_message(self.conn, self.message("/resume"))
+        self.assertTrue(any("и так идёт" in text for text in self.sent))
+        self.assertIsNone(bot.active_round(self.conn))
+
+    def test_resume_while_stopped_points_to_start(self):
+        bot.state_set(self.conn, "stopped", True)
+        bot.is_chat_admin = lambda msg: False
+        bot.handle_message(self.conn, self.message("/resume"))
+        self.assertTrue(any("/start" in text for text in self.sent))
+        self.assertIsNone(bot.active_round(self.conn))
+
+    def test_start_clears_auto_pause(self):
+        bot.state_set(self.conn, "auto_paused", True)
+        bot.handle_message(self.conn, self.message("/start"))
+        self.assertFalse(bot.auto_paused(self.conn))
+        self.assertIsNotNone(bot.active_round(self.conn))
+
+    def test_next_does_not_resume_auto_pause(self):
+        bot.state_set(self.conn, "auto_paused", True)
+        bot.handle_message(self.conn, self.message("/next"))
+        self.assertTrue(any("/resume" in text for text in self.sent))
+        self.assertIsNone(bot.active_round(self.conn))
 
 
 class TopicTest(BotTest):

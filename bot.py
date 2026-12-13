@@ -389,6 +389,28 @@ def ask_question(conn) -> bool:
         return True
 
 
+def mark_reaction(conn) -> None:
+    """Ответ или команда: серия молчаливых вопросов прервана."""
+    state_set(conn, "silent_rounds", 0)
+    row = active_round(conn)
+    if row:
+        state_set(conn, "reacted_round", row["id"])
+
+
+def note_closed_round(conn, row) -> None:
+    """Посчитать раунд без реакции; третий подряд ставит бота на паузу."""
+    if state_get(conn, "reacted_round") == row["id"]:
+        state_set(conn, "silent_rounds", 0)
+        return
+    silent = int(state_get(conn, "silent_rounds", 0)) + 1
+    state_set(conn, "silent_rounds", silent)
+    if silent < SILENT_ROUNDS_LIMIT or auto_paused(conn):
+        return
+    state_set(conn, "silent_rounds", 0)
+    state_set(conn, "auto_paused", True)
+    send_to(conn, AUTO_PAUSE_TEXT)
+
+
 def close_round(conn, row, reveal: bool = True, intro: str = "Ответ:") -> bool:
     """Закрыть раунд. Возвращает False, если его уже закрыл другой поток."""
     question = question_for_round(row)
@@ -396,11 +418,10 @@ def close_round(conn, row, reveal: bool = True, intro: str = "Ответ:") -> b
     conn.commit()
     if not closed:
         return False
-    if not question:
-        return True
-    if reveal:
+    if question and reveal:
         send(f"{intro} {question['answer']}.{question_suffix(question)}",
              reply_to=row["message_id"], thread=row["thread"])
+    note_closed_round(conn, row)
     return True
 
 
@@ -413,6 +434,11 @@ _last_answer_ts: dict[int, float] = {}
 
 def is_stopped(conn) -> bool:
     return bool(state_get(conn, "stopped", False))
+
+
+def auto_paused(conn) -> bool:
+    """Авто-пауза после серии молчаливых вопросов; снимается /resume."""
+    return bool(state_get(conn, "auto_paused", False))
 
 
 def paused_until(conn) -> float | None:
@@ -458,7 +484,7 @@ def close_active(conn, note: str | None = None) -> bool:
 
 def maybe_ask(conn) -> bool:
     """Задать вопрос, если бот не остановлен/на паузе и окно открыто."""
-    if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn):
+    if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn) or auto_paused(conn):
         return False
     if active_round(conn):
         return False
@@ -469,11 +495,20 @@ def maybe_ask(conn) -> bool:
 
 
 NEXT_VOTES_REQUIRED = 3
+SILENT_ROUNDS_LIMIT = 3
+AUTO_PAUSE_TEXT = (
+    f"😴 {SILENT_ROUNDS_LIMIT} вопроса подряд прошли без ответов и команд — "
+    "приостанавливаю работу, чтобы не спрашивать в пустоту.\n"
+    "Чтобы продолжить, любой участник может отправить /resume."
+)
 
 
 def skip_question(conn) -> None:
     """Закрыть текущий вопрос с показом ответа и задать другой."""
     now_dt = datetime.now(TZ_UFA)
+    if auto_paused(conn):
+        send_to(conn, "Игра на паузе после серии молчаливых вопросов — возобновить: /resume.")
+        return
     if is_stopped(conn) or paused_until(conn) or not can_ask(now_dt):
         send_to(conn, f"Сейчас вопросов нет: окно {window_text()} по Уфе.")
         return
@@ -522,10 +557,10 @@ HELP_TEXT = (
     "другие сообщения я не считаю (опечатки прощаю). За верный ответ +1.\n\n"
     "/top — счёт за сегодня\n"
     "/help — эта справка\n"
-    f"/next — сменить вопрос: админу сразу, остальным — {NEXT_VOTES_REQUIRED} голоса\n\n"
+    f"/next — сменить вопрос: админу сразу, остальным — {NEXT_VOTES_REQUIRED} голоса\n"
+    "/resume — возобновить игру после паузы\n\n"
     "Команды админов группы:\n"
     "/pause — пауза до завтрашнего утра\n"
-    "/resume — снять паузу\n"
     "/stop — остановить бота\n"
     "/start — запустить снова\n"
     "/pack — список паков, остаток вопросов и выбор пака\n"
@@ -549,11 +584,12 @@ PUBLIC_COMMANDS = [
     {"command": "top", "description": "Счёт за сегодня"},
     {"command": "help", "description": "Справка"},
     {"command": "next", "description": f"Сменить вопрос ({NEXT_VOTES_REQUIRED} голоса или админ)"},
+    {"command": "resume", "description": "Возобновить игру после паузы"},
 ]
 
 
 def register_commands() -> None:
-    """Меню команд: всем — /top и /help, админам группы — полный набор."""
+    """Меню команд: публичный набор — всем, полный — админам группы."""
     api("setMyCommands", commands=json.dumps(PUBLIC_COMMANDS, ensure_ascii=False))
     try:
         api("setMyCommands",
@@ -595,6 +631,7 @@ def handle_topic_command(conn, msg: dict) -> None:
     """Запомнить тему, из которой вызвали /topic; из общего чата — сбросить."""
     if not is_chat_admin(msg):
         return
+    mark_reaction(conn)                # команда — тоже реакция на вопрос
     thread = msg.get("message_thread_id") or None
     state_set(conn, "topic", thread)
     where = "общем чате" if thread is None else f"этой теме (thread {thread})"
@@ -602,14 +639,19 @@ def handle_topic_command(conn, msg: dict) -> None:
 
 
 def handle_command(conn, msg: dict, text: str) -> None:
-    """Команды в чате: /top и /help — всем, остальные — админам группы."""
+    """Команды в чате: /top, /help и /resume — всем, остальные — админам группы."""
     command = text.casefold().split()[0].split("@")[0]
+    mark_reaction(conn)                # команда — тоже реакция на вопрос
 
     if command in ("/top", "/rating", "/счет", "/счёт"):
         send_standings(conn)
         return
 
-    if command in ("/stop", "/pause", "/resume", "/start"):
+    if command == "/resume":
+        handle_resume_command(conn)
+        return
+
+    if command in ("/stop", "/pause", "/start"):
         handle_admin_command(conn, msg, command)
         return
 
@@ -638,6 +680,27 @@ def send_standings(conn) -> None:
     send_to(conn, "🏆 Счёт за сегодня:\n\n" + "\n".join(lines))
 
 
+def handle_resume_command(conn) -> None:
+    """Возобновить игру: доступно всем, снимает /pause и авто-паузу."""
+    if is_stopped(conn):
+        send_to(conn, "Бот остановлен — сначала /start.")
+        return
+    pack_id = exhausted_pack(conn)
+    was_paused = paused_until(conn) or auto_paused(conn)
+    if not was_paused and pack_id is None:
+        send_to(conn, "Игра и так идёт.")
+        return
+    state_set(conn, "paused_until", None)
+    state_set(conn, "auto_paused", False)
+    state_set(conn, "silent_rounds", 0)
+    if pack_id is not None:
+        send_to(conn, f"В паке {pack_id} закончились вопросы — выберите новый /pack "
+                      f"или сбросьте /reset_pack {pack_id}.")
+        return
+    send_to(conn, "▶️ Игра продолжается.")
+    maybe_ask(conn)
+
+
 def handle_admin_command(conn, msg: dict, command: str) -> None:
     if not is_chat_admin(msg):
         if command in ("/stop", "/pause"):
@@ -656,24 +719,11 @@ def handle_admin_command(conn, msg: dict, command: str) -> None:
         close_active(conn, f"⏸ Пауза. Вернусь {pretty_time(until.timestamp())}.")
         return
 
-    if command == "/resume":
-        if is_stopped(conn):
-            send_to(conn, "Бот остановлен — сначала /start.")
-            return
-        was_paused = paused_until(conn)
-        state_set(conn, "paused_until", None)
-        send_to(conn, "▶️ Пауза снята." if was_paused else "Пауза и не стояла.")
-        pack_id = exhausted_pack(conn)
-        if pack_id is not None:
-            send_to(conn, f"В паке {pack_id} закончились вопросы — выберите новый /pack "
-                          f"или сбросьте /reset_pack {pack_id}.")
-            return
-        maybe_ask(conn)
-        return
-
     if command == "/start":
         state_set(conn, "stopped", False)
         state_set(conn, "paused_until", None)
+        state_set(conn, "auto_paused", False)
+        state_set(conn, "silent_rounds", 0)
         if not maybe_ask(conn):
             pack_id = exhausted_pack(conn)
             if pack_id is not None:
@@ -748,8 +798,10 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
                           f"или сбросьте историю: /reset_pack {pack_id}.")
             return
     where = "встроенной базы" if pack_id is None else f"пака {pack_id}"
-    if is_stopped(conn) or paused_until(conn) or not can_ask(datetime.now(TZ_UFA)):
-        send_to(conn, f"Дальше буду задавать вопросы из {where}.")
+    if (is_stopped(conn) or paused_until(conn) or auto_paused(conn)
+            or not can_ask(datetime.now(TZ_UFA))):
+        hint = " Игра на паузе — возобновить: /resume." if auto_paused(conn) else ""
+        send_to(conn, f"Дальше буду задавать вопросы из {where}.{hint}")
         return
     if not ask_question(conn):
         send_to(conn, f"Переключился на вопросы из {where}, но сейчас вопрос не задан.")
@@ -794,6 +846,8 @@ def handle_answer(conn, msg: dict, text: str) -> None:
     if row["message_id"] is None or reply_to != row["message_id"]:
         return
 
+    mark_reaction(conn)                # попытка ответа — реакция, даже неверная
+
     user = msg.get("from") or {}
     uid = user.get("id")
     now = time.time()
@@ -832,11 +886,12 @@ def accept_answer(conn, msg: dict, row, question: dict) -> None:
             (today, uid, name),
         )
         conn.commit()
+        note_closed_round(conn, row)
         comment = question_suffix(question)
         send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
              reply_to=msg.get("message_id"), thread=row["thread"])
         now_dt = datetime.now(TZ_UFA)
-        if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn):
+        if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn) or auto_paused(conn):
             return                               # бот на паузе — новый не задаём
         if can_ask(now_dt):
             ask_question(conn)                   # сразу следующий вопрос
@@ -883,9 +938,10 @@ def tick(conn, now: datetime) -> str:
     stored = state_get(conn, "paused_until")
     if stored and time.time() >= float(stored):
         state_set(conn, "paused_until", None)
-        send_to(conn, "▶️ Пауза закончилась — продолжаю задавать вопросы.")
+        if not auto_paused(conn):
+            send_to(conn, "▶️ Пауза закончилась — продолжаю задавать вопросы.")
 
-    if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn):
+    if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn) or auto_paused(conn):
         return "frozen"
 
     row = active_round(conn)
@@ -896,7 +952,9 @@ def tick(conn, now: datetime) -> str:
     else:
         action = "idle"
 
-    if row is None and can_ask(now):
+    if row is None and auto_paused(conn) and action == "reveal":
+        action = "auto-pause"           # третий молчаливый раунд подряд
+    if row is None and can_ask(now) and not auto_paused(conn):
         ask_question(conn)              # сразу следующий вопрос
         action = "reveal+ask" if action == "reveal" else "ask"
     elif row is None and in_day(now) and not can_ask(now):
