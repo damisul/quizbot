@@ -608,6 +608,111 @@ class PackCommandTest(BotTest):
         self.assertEqual([], self.sent)
 
 
+class PackExhaustionTest(BotTest):
+    """Пак не повторяет вопросы; когда кончился — пауза и уведомление админам."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_packs = (bot.PACKS_DIR, bot._pack_store)
+        self.tmp = tempfile.TemporaryDirectory()
+        bot.PACKS_DIR = Path(self.tmp.name)
+        bot._pack_store = packs.PackStore(bot.PACKS_DIR)
+        self.write_pack(7, [("gq71", "Первый?", "Раз"), ("gq72", "Второй?", "Два")])
+        self.write_pack(8, [("gq81", "Третий?", "Три")])
+        bot.api = lambda method, **params: {"result": [{"user": {"username": "boss"}}]}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        bot.PACKS_DIR, bot._pack_store = self._saved_packs
+        super().tearDown()
+
+    def write_pack(self, pack_id, questions):
+        data = {
+            "pack": {"id": pack_id, "title": f"Пак {pack_id}", "truedl": 3.0,
+                     "difficulty": "лёгкий"},
+            "questions": [{"id": qid, "question": text, "answer": answer, "aliases": []}
+                          for qid, text, answer in questions],
+        }
+        (bot.PACKS_DIR / f"{pack_id}.json").write_text(
+            json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def exhaust(self, pack_id=7):
+        bot.state_set(self.conn, "pack", pack_id)
+        ids = [question["id"] for question in bot._pack_store.get(pack_id).questions]
+        bot.state_set(self.conn, "used", ids)
+        self.sent.clear()
+
+    def test_exhaustion_notifies_once_and_pauses(self):
+        self.exhaust()
+        self.assertFalse(bot.ask_question(self.conn))
+        self.assertEqual(7, bot.exhausted_pack(self.conn))
+        self.assertEqual(1, len(self.sent))
+        self.assertIn("@boss", self.sent[0])
+        self.assertIn("закончились", self.sent[0])
+        self.assertFalse(bot.ask_question(self.conn))
+        self.assertEqual(1, len(self.sent))
+        self.assertEqual("frozen", bot.tick(self.conn, datetime.now(bot.TZ_UFA)))
+
+    def test_pack_list_shows_remaining(self):
+        bot.state_set(self.conn, "used", ["gq71", "gq72"])
+        bot.handle_message(self.conn, self.message("/pack"))
+        listing = next(text for text in self.sent if text.startswith("📦"))
+        self.assertIn("7 · Пак 7", listing)
+        self.assertIn("осталось 0", listing)
+        self.assertIn("8 · Пак 8", listing)
+        self.assertIn("осталось 1", listing)
+
+    def test_reset_pack_restores_history_and_resumes(self):
+        self.exhaust()
+        self.assertFalse(bot.ask_question(self.conn))
+        self.sent.clear()
+        bot.handle_message(self.conn, self.message("/reset_pack 7"))
+        self.assertIsNone(bot.exhausted_pack(self.conn))
+        row = bot.active_round(self.conn)
+        self.assertIsNotNone(row)
+        self.assertEqual(7, row["pack"])
+        self.assertEqual({row["qid"]}, set(bot.state_get(self.conn, "used", [])))
+        self.assertTrue(any("снова доступны" in text for text in self.sent))
+
+    def test_reset_pack_is_admin_only(self):
+        self.exhaust()
+        bot.is_chat_admin = lambda msg: False
+        bot.handle_message(self.conn, self.message("/reset_pack 7"))
+        self.assertEqual({"gq71", "gq72"}, set(bot.state_get(self.conn, "used", [])))
+        self.assertEqual([], self.sent)
+
+    def test_reset_unknown_pack_is_reported(self):
+        bot.handle_message(self.conn, self.message("/reset_pack 999"))
+        self.assertTrue(any("999" in text for text in self.sent))
+
+    def test_selecting_new_pack_lifts_exhaustion_pause(self):
+        self.exhaust()
+        self.assertFalse(bot.ask_question(self.conn))
+        self.sent.clear()
+        bot.handle_message(self.conn, self.message("/pack 8"))
+        self.assertIsNone(bot.exhausted_pack(self.conn))
+        row = bot.active_round(self.conn)
+        self.assertIsNotNone(row)
+        self.assertEqual(8, row["pack"])
+
+    def test_selecting_same_exhausted_pack_keeps_pause(self):
+        self.exhaust()
+        self.assertFalse(bot.ask_question(self.conn))
+        self.sent.clear()
+        bot.handle_message(self.conn, self.message("/pack 7"))
+        self.assertEqual(7, bot.exhausted_pack(self.conn))
+        self.assertIsNone(bot.active_round(self.conn))
+        self.assertTrue(any("/reset_pack 7" in text for text in self.sent))
+
+    def test_base_still_repeats(self):
+        ids = [question["id"] for question in bot.question_base().questions]
+        bot.state_set(self.conn, "pack", None)
+        bot.state_set(self.conn, "used", ids)
+        self.assertTrue(bot.ask_question(self.conn))
+        self.assertEqual(1, len(bot.state_get(self.conn, "used", [])))
+        self.assertIsNone(bot.exhausted_pack(self.conn))
+
+
 class TopicTest(BotTest):
     """Форум: бот пишет в выбранную тему и игнорирует остальные."""
 

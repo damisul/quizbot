@@ -71,3 +71,14 @@ class PackStore:
             return None
         self._bases[pack_id] = base
         return base
+
+    def remaining(self, used: set[str]) -> dict[int, int]:
+        """Сколько вопросов каждого пака ещё не задавалось."""
+        counts = {}
+        for pack in self.list():
+            base = self.get(pack["id"])
+            counts[pack["id"]] = (
+                sum(1 for question in base.questions if question["id"] not in used)
+                if base else 0
+            )
+        return counts

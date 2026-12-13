@@ -265,6 +265,12 @@ def selected_pack(conn) -> int | None:
     return int(pack_id) if pack_id is not None else None
 
 
+def exhausted_pack(conn) -> int | None:
+    """Пак, в котором закончились вопросы; None — такой паузы нет."""
+    pack_id = state_get(conn, "pack_exhausted")
+    return int(pack_id) if pack_id is not None else None
+
+
 def base_for_pack(pack_id: int | None) -> QuestionBase | None:
     """База пака; для None — встроенная, для пропавшего пака — None."""
     return question_base() if pack_id is None else _pack_store.get(pack_id)
@@ -289,14 +295,53 @@ def question_suffix(question: dict) -> str:
 
 
 def pick_question(conn) -> dict | None:
-    """Вопрос, которого ещё не было; когда круг кончился — начинаем заново."""
-    base = base_for_pack(selected_pack(conn)) or question_base()
+    """Следующий вопрос; в паке не повторяется, встроенная база идёт по кругу."""
+    pack_id = selected_pack(conn)
+    pack_base = _pack_store.get(pack_id) if pack_id is not None else None
     used = set(state_get(conn, "used", []))
+    if pack_base is not None:
+        return pack_base.pick(used)
+    base = question_base()
     question = base.pick(used)
     if question is None and used:
         state_set(conn, "used", [])
         question = base.pick(set())
     return question
+
+
+def pack_title(pack_id: int) -> str:
+    """Название пака для сообщений; номер, если файл уже пропал."""
+    for pack in _pack_store.list():
+        if pack["id"] == pack_id:
+            return pack["title"]
+    return str(pack_id)
+
+
+def admin_mentions() -> str:
+    """Упоминания админов чата одной строкой; пусто — если API не ответил."""
+    try:
+        result = api("getChatAdministrators", chat_id=CHAT_ID).get("result") or []
+    except Exception:  # noqa: BLE001
+        return ""
+    names = []
+    for item in result:
+        user = item.get("user") or {}
+        if user.get("is_bot") or not user.get("username"):
+            continue
+        names.append("@" + user["username"])
+    return " ".join(names)
+
+
+def note_pack_exhausted(conn, pack_id: int) -> None:
+    """Пак кончился: один раз предупредить админов и встать на паузу."""
+    if exhausted_pack(conn) == pack_id:
+        return
+    state_set(conn, "pack_exhausted", pack_id)
+    mentions = admin_mentions()
+    who = f"{mentions}, " if mentions else "Администраторы, "
+    send_to(conn, f"⚠️ {who}в паке «{pack_title(pack_id)}» ({pack_id}) "
+                  "закончились вопросы — поставил бота на паузу.\n"
+                  f"Выберите новый пак: /pack <номер> или сбросьте этот: /reset_pack {pack_id}.")
 
 
 def active_round(conn):
@@ -323,6 +368,8 @@ def ask_question(conn) -> bool:
             pack_id = None
         question = pick_question(conn)
         if not question:
+            if pack_id is not None:
+                note_pack_exhausted(conn, pack_id)
             return False
         text = f"❓ Викторина\n\n{question['question']}\n\n{ANSWER_HINT}"
         thread = selected_topic(conn)
@@ -411,7 +458,7 @@ def close_active(conn, note: str | None = None) -> bool:
 
 def maybe_ask(conn) -> bool:
     """Задать вопрос, если бот не остановлен/на паузе и окно открыто."""
-    if is_stopped(conn) or paused_until(conn):
+    if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn):
         return False
     if active_round(conn):
         return False
@@ -481,7 +528,8 @@ HELP_TEXT = (
     "/resume — снять паузу\n"
     "/stop — остановить бота\n"
     "/start — запустить снова\n"
-    "/pack — список паков и выбор пака\n"
+    "/pack — список паков, остаток вопросов и выбор пака\n"
+    "/reset_pack <номер> — сбросить историю вопросов пака\n"
     "/topic — писать в эту тему (для форумов)"
 )
 
@@ -494,6 +542,7 @@ ADMIN_COMMANDS = [
     {"command": "stop", "description": "Остановить бота"},
     {"command": "start", "description": "Запустить бота снова"},
     {"command": "pack", "description": "Список паков и выбор пака"},
+    {"command": "reset_pack", "description": "Сбросить историю вопросов пака"},
     {"command": "topic", "description": "Писать вопросы в эту тему"},
 ]
 PUBLIC_COMMANDS = [
@@ -572,6 +621,10 @@ def handle_command(conn, msg: dict, text: str) -> None:
         handle_pack_command(conn, msg, text)
         return
 
+    if command == "/reset_pack":
+        handle_reset_pack_command(conn, msg, text)
+        return
+
     if command in ("/help", "/start"):
         send_to(conn, HELP_TEXT)
 
@@ -610,6 +663,11 @@ def handle_admin_command(conn, msg: dict, command: str) -> None:
         was_paused = paused_until(conn)
         state_set(conn, "paused_until", None)
         send_to(conn, "▶️ Пауза снята." if was_paused else "Пауза и не стояла.")
+        pack_id = exhausted_pack(conn)
+        if pack_id is not None:
+            send_to(conn, f"В паке {pack_id} закончились вопросы — выберите новый /pack "
+                          f"или сбросьте /reset_pack {pack_id}.")
+            return
         maybe_ask(conn)
         return
 
@@ -617,23 +675,31 @@ def handle_admin_command(conn, msg: dict, command: str) -> None:
         state_set(conn, "stopped", False)
         state_set(conn, "paused_until", None)
         if not maybe_ask(conn):
-            send_to(conn, f"▶️ Запущен. Вопросы — в окне {window_text()}.")
+            pack_id = exhausted_pack(conn)
+            if pack_id is not None:
+                send_to(conn, f"▶️ Запущен, но в паке {pack_id} закончились вопросы — "
+                              f"выберите новый /pack или сбросьте /reset_pack {pack_id}.")
+            else:
+                send_to(conn, f"▶️ Запущен. Вопросы — в окне {window_text()}.")
 
 
 PACK_LIST_LIMIT = 40
 
 
-def pack_list_text(packs: list[dict], current: int | None) -> str:
-    """Список паков для чата: номер, название, сложность, число вопросов."""
+def pack_list_text(packs: list[dict], current: int | None,
+                   remaining: dict[int, int] | None = None) -> str:
+    """Список паков для чата: номер, название, сложность, сколько ещё не задано."""
     if not packs:
         return (f"Паков нет. Положите файлы <id>.json в {PACKS_DIR} "
                 "и выберите пак командой /pack <номер>.")
+    remaining = remaining or {}
     lines = ["📦 Паки вопросов:"]
     for pack in packs[:PACK_LIST_LIMIT]:
         truedl = "—" if pack["truedl"] is None else f"{pack['truedl']:.1f}"
+        left = remaining.get(pack["id"], pack["count"])
         mark = " ← выбран" if pack["id"] == current else ""
         lines.append(f"{pack['id']} · {pack['title']} · {pack['difficulty']} "
-                     f"(TrueDL {truedl}) · {pack['count']} вопр.{mark}")
+                     f"(TrueDL {truedl}) · {pack['count']} вопр. · осталось {left}{mark}")
     if len(packs) > PACK_LIST_LIMIT:
         lines.append(f"…и ещё {len(packs) - PACK_LIST_LIMIT}")
     if current is None:
@@ -648,7 +714,9 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
         return
     args = text.split()[1:]
     if not args:
-        send_to(conn, pack_list_text(_pack_store.list(), selected_pack(conn)))
+        used = set(state_get(conn, "used", []))
+        send_to(conn, pack_list_text(_pack_store.list(), selected_pack(conn),
+                                     _pack_store.remaining(used)))
         return
 
     target = args[0].casefold()
@@ -663,16 +731,57 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
         send_to(conn, "Выберите пак: /pack <номер> или /pack main.")
         return
 
+    was_exhausted = exhausted_pack(conn)
+    if was_exhausted is not None and was_exhausted != pack_id:
+        state_set(conn, "pack_exhausted", None)
     state_set(conn, "pack", pack_id)
     row = active_round(conn)
     if row:
         close_round(conn, row)                 # переключение сразу: старый закрываем
+    if pack_id is not None and exhausted_pack(conn) == pack_id:
+        base = _pack_store.get(pack_id)
+        used = set(state_get(conn, "used", []))
+        if base is not None and base.pick(used):
+            state_set(conn, "pack_exhausted", None)   # в файле появились новые вопросы
+        else:
+            send_to(conn, f"В паке {pack_id} закончились вопросы — выберите другой "
+                          f"или сбросьте историю: /reset_pack {pack_id}.")
+            return
     where = "встроенной базы" if pack_id is None else f"пака {pack_id}"
     if is_stopped(conn) or paused_until(conn) or not can_ask(datetime.now(TZ_UFA)):
         send_to(conn, f"Дальше буду задавать вопросы из {where}.")
         return
     if not ask_question(conn):
         send_to(conn, f"Переключился на вопросы из {where}, но сейчас вопрос не задан.")
+
+
+def handle_reset_pack_command(conn, msg: dict, text: str) -> None:
+    """Сбросить историю вопросов пака: /reset_pack <номер>."""
+    if not is_chat_admin(msg):
+        return
+    args = text.split()[1:]
+    if not args or not args[0].isdigit():
+        send_to(conn, "Сбросить историю пака: /reset_pack <номер>.")
+        return
+
+    pack_id = int(args[0])
+    base = _pack_store.get(pack_id)
+    if base is None:
+        send_to(conn, f"Пак {pack_id} не найден в {PACKS_DIR}.")
+        return
+
+    used = set(state_get(conn, "used", []))
+    ids = {question["id"] for question in base.questions}
+    removed = used & ids
+    state_set(conn, "used", sorted(used - ids))
+    if exhausted_pack(conn) == pack_id:
+        state_set(conn, "pack_exhausted", None)
+    if removed:
+        send_to(conn, f"🧹 Пак {pack_id}: {len(removed)} вопросов снова доступны.")
+    else:
+        send_to(conn, f"🧹 Пак {pack_id}: история и так была пуста.")
+    if selected_pack(conn) == pack_id and not exhausted_pack(conn):
+        maybe_ask(conn)
 
 
 def handle_answer(conn, msg: dict, text: str) -> None:
@@ -727,7 +836,7 @@ def accept_answer(conn, msg: dict, row, question: dict) -> None:
         send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
              reply_to=msg.get("message_id"), thread=row["thread"])
         now_dt = datetime.now(TZ_UFA)
-        if is_stopped(conn) or paused_until(conn):
+        if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn):
             return                               # бот на паузе — новый не задаём
         if can_ask(now_dt):
             ask_question(conn)                   # сразу следующий вопрос
@@ -776,7 +885,7 @@ def tick(conn, now: datetime) -> str:
         state_set(conn, "paused_until", None)
         send_to(conn, "▶️ Пауза закончилась — продолжаю задавать вопросы.")
 
-    if is_stopped(conn) or paused_until(conn):
+    if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn):
         return "frozen"
 
     row = active_round(conn)
