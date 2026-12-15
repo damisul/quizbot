@@ -75,6 +75,26 @@ class MatchingTest(unittest.TestCase):
                 self.assertTrue(bot.is_correct(text, place))
         self.assertFalse(bot.is_correct("Антверпен", place))
 
+    def test_forgives_ending_in_short_word(self):
+        """«пуль/пуля»: у четырёхбуквенного ответа основа в три буквы, порог не пробить."""
+        currency = {"id": "t7", "question": "?", "answer": "Пуль", "aliases": []}
+        for text in ["Пуль", "пуль", "Пуля", "пуля", "Пули", "пулю"]:
+            with self.subTest(text=text):
+                self.assertTrue(bot.is_correct(text, currency))
+        for text in ["сум", "афгани", "крона"]:
+            with self.subTest(text=text):
+                self.assertFalse(bot.is_correct(text, currency))
+
+    def test_does_not_forgive_consonant_typo_in_short_word(self):
+        """Согласная на конце — не окончание: «стоп» не должен стать «столом»."""
+        table = {"id": "t8", "question": "?", "answer": "Стол", "aliases": []}
+        for text in ["стол", "Стол", "стола", "столе"]:
+            with self.subTest(text=text):
+                self.assertTrue(bot.is_correct(text, table))
+        for text in ["стоп", "стог", "стал"]:
+            with self.subTest(text=text):
+                self.assertFalse(bot.is_correct(text, table))
+
 
 class QuestionBaseTest(unittest.TestCase):
     """Инварианты базы вопросов."""

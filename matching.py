@@ -28,16 +28,31 @@ def _tokens(text: str) -> list[str]:
 
 _CYR = re.compile(r"[а-яё]", re.IGNORECASE)
 
+# Окончания, которыми различаются словоформы: гласные и ь/й. Согласную на конце не
+# прощаем — иначе «стол» примет «стоп».
+_ENDINGS = frozenset("аеёиоуыэюяйь")
+
 
 def _token_match(a: str, b: str) -> bool:
     """Совпадение с поправкой на русскую морфологию: шоколадная/шоколадной."""
     if a == b:
         return True
+    if not (_CYR.search(a) and _CYR.search(b)):
+        return False
     # срез первых букв — правило для русских словоформ; на латинице он ловит
     # разные слова (черепаха/чёрная → cherepakha/chernaya), поэтому только кириллица
-    if _CYR.search(a) and _CYR.search(b) and min(len(a), len(b)) >= 4 and a[:4] == b[:4]:
+    if min(len(a), len(b)) >= 4 and a[:4] == b[:4]:
         return True
-    return False
+    # короткие слова: у четырёхбуквенного ответа основа — три буквы, и «пуль/пуля»
+    # рушится как раз на четвёртой. Прощаем различие только в последней букве и
+    # только когда оба варианта оканчиваются на гласную или ь/й (то есть на
+    # окончание), а не на согласную — так «стоп» не станет «столом».
+    return (
+        min(len(a), len(b)) >= 4
+        and a[:-1] == b[:-1]
+        and a[-1] in _ENDINGS
+        and b[-1] in _ENDINGS
+    )
 
 
 def _covers(guess: list[str], want: list[str]) -> bool:
