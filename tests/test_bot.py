@@ -100,7 +100,7 @@ class QuestionBaseTest(unittest.TestCase):
     """Инварианты базы вопросов."""
 
     def test_base_is_consistent(self):
-        questions = bot.question_base().questions
+        questions = bot.pack_base(0).questions
         self.assertGreater(len(questions), 0)
         for q in questions:
             with self.subTest(qid=q["id"]):
@@ -148,7 +148,7 @@ class BotTest(unittest.TestCase):
         """Задать вопрос и вернуть (открытый раунд, вопрос из базы)."""
         self.assertTrue(bot.ask_question(self.conn))
         row = bot.active_round(self.conn)
-        question = bot.question_base().get(row["qid"])
+        question = bot.pack_base(0).get(row["qid"])
         return row, question
 
     def message(self, text, reply_to=None, uid=1, name="игрок", thread=None):
@@ -362,7 +362,7 @@ class AnswerOrderTest(unittest.TestCase):
     def test_congratulation_goes_before_next_question(self):
         self.assertTrue(bot.ask_question(self.conn))
         row = bot.active_round(self.conn)
-        question = bot.question_base().get(row["qid"])
+        question = bot.pack_base(0).get(row["qid"])
         self.sent.clear()
 
         msg = {"chat": {"id": CHAT}, "from": {"id": 1, "username": "игрок"},
@@ -638,6 +638,13 @@ class PackCommandTest(BotTest):
         }
         (bot.PACKS_DIR / "7.json").write_text(
             json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        base = {
+            "pack": {"id": 0, "title": "Основная база", "truedl": None, "difficulty": "—"},
+            "questions": [{"id": "q0001", "question": "Вопрос из базы?", "answer": "База",
+                           "aliases": []}],
+        }
+        (bot.PACKS_DIR / "0.json").write_text(
+            json.dumps(base, ensure_ascii=False), encoding="utf-8")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -653,12 +660,22 @@ class PackCommandTest(BotTest):
         row = bot.active_round(self.conn)
         self.assertEqual(7, row["pack"])
         self.assertEqual("Вопрос из пака?", bot.question_for_round(row)["question"])
-        bot.handle_message(self.conn, self.message("/pack main"))
-        self.assertIsNone(bot.selected_pack(self.conn))
+        bot.handle_message(self.conn, self.message("/pack 0"))
+        self.assertEqual(0, bot.selected_pack(self.conn))
         self.assertEqual("Вопрос из пака?", bot.question_for_round(row)["question"])
         new_row = bot.active_round(self.conn)
-        self.assertIsNone(new_row["pack"])
-        self.assertIsNotNone(bot.question_base().get(new_row["qid"]))
+        self.assertEqual(0, new_row["pack"])
+        self.assertIsNotNone(bot.pack_base(0).get(new_row["qid"]))
+        self.assertEqual("Вопрос из базы?", bot.question_for_round(new_row)["question"])
+
+    def test_main_alias_is_gone(self):
+        bot.handle_message(self.conn, self.message("/pack main"))
+        self.assertEqual(0, bot.selected_pack(self.conn))
+        self.assertTrue(any("Выберите пак" in text for text in self.sent))
+
+    def test_old_round_without_pack_reads_base(self):
+        row = {"pack": None, "qid": "q0001"}
+        self.assertEqual("Вопрос из базы?", bot.question_for_round(row)["question"])
 
     def test_unknown_pack_is_reported(self):
         bot.handle_message(self.conn, self.message("/pack 999"))
@@ -766,13 +783,19 @@ class PackExhaustionTest(BotTest):
         self.assertIsNone(bot.active_round(self.conn))
         self.assertTrue(any("/reset_pack 7" in text for text in self.sent))
 
-    def test_base_still_repeats(self):
-        ids = [question["id"] for question in bot.question_base().questions]
-        bot.state_set(self.conn, "pack", None)
-        bot.state_set(self.conn, "used", ids)
+    def test_main_base_is_pack_zero_and_exhausts(self):
+        self.write_pack(0, [("q1", "Из базы?", "База")])
+        bot.state_set(self.conn, "pack", None)          # так было до перехода на пак 0
+        bot.state_set(self.conn, "used", ["q1"])
+        self.assertEqual(0, bot.selected_pack(self.conn))
+        self.assertFalse(bot.ask_question(self.conn))
+        self.assertEqual(0, bot.exhausted_pack(self.conn))
+
+    def test_missing_pack_falls_back_to_base(self):
+        self.write_pack(0, [("q1", "Из базы?", "База")])
+        bot.state_set(self.conn, "pack", 77)
         self.assertTrue(bot.ask_question(self.conn))
-        self.assertEqual(1, len(bot.state_get(self.conn, "used", [])))
-        self.assertIsNone(bot.exhausted_pack(self.conn))
+        self.assertEqual(0, bot.active_round(self.conn)["pack"])
 
 
 class SilentRoundsTest(BotTest):

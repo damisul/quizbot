@@ -13,7 +13,7 @@ ENV PYTHONUNBUFFERED=1 \
     QUIZBOT_WINDOW=1800
 
 WORKDIR /app
-COPY *.py questions.json README.md ./
+COPY *.py README.md ./
 
 RUN adduser -D -u 10001 -h /app quizbot \
  && mkdir -p /data \

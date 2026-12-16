@@ -32,8 +32,8 @@ from questions import QuestionBase
 
 BASE = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("QUIZBOT_DB") or (BASE / "quizbot.db"))
-QUESTIONS_PATH = Path(os.environ.get("QUIZBOT_QUESTIONS") or (BASE / "questions.json"))
 PACKS_DIR = Path(os.environ.get("QUIZBOT_PACKS") or (BASE / "packs"))
+DEFAULT_PACK = 0          # основная база — обычный пак с номером 0
 
 TZ_UFA = timezone(timedelta(hours=5))
 
@@ -272,22 +272,13 @@ def display_name(msg: dict) -> str:
 
 # ---- вопросы ---------------------------------------------------------------
 
-_question_base: QuestionBase | None = None
 _pack_store = PackStore(PACKS_DIR)
 
 
-def question_base() -> QuestionBase:
-    """База вопросов: читается с диска один раз за запуск."""
-    global _question_base
-    if _question_base is None:
-        _question_base = QuestionBase.load(QUESTIONS_PATH)
-    return _question_base
-
-
-def selected_pack(conn) -> int | None:
-    """Выбранный админом пак; None — встроенная база."""
+def selected_pack(conn) -> int:
+    """Выбранный админом пак; по умолчанию — основная база (пак 0)."""
     pack_id = state_get(conn, "pack")
-    return int(pack_id) if pack_id is not None else None
+    return int(pack_id) if pack_id is not None else DEFAULT_PACK
 
 
 def exhausted_pack(conn) -> int | None:
@@ -296,19 +287,20 @@ def exhausted_pack(conn) -> int | None:
     return int(pack_id) if pack_id is not None else None
 
 
-def base_for_pack(pack_id: int | None) -> QuestionBase | None:
-    """База пака; для None — встроенная, для пропавшего пака — None."""
-    return question_base() if pack_id is None else _pack_store.get(pack_id)
+def pack_base(pack_id: int | None) -> QuestionBase | None:
+    """База пака; pack=NULL в старых раундах — это основная база (пак 0)."""
+    return _pack_store.get(DEFAULT_PACK if pack_id is None else pack_id)
 
 
 def question_for_round(row) -> dict | None:
-    """Вопрос раунда: ищем в его паке, иначе во встроенной базе (pack=NULL)."""
-    base = base_for_pack(row["pack"])
-    if base is not None:
-        question = base.get(row["qid"])
-        if question:
-            return question
-    return question_base().get(row["qid"])
+    """Вопрос раунда: ищем в его паке, иначе в основной базе."""
+    for pack_id in (row["pack"], DEFAULT_PACK):
+        base = pack_base(pack_id)
+        if base is not None:
+            question = base.get(row["qid"])
+            if question:
+                return question
+    return None
 
 
 def question_suffix(question: dict) -> str:
@@ -320,18 +312,11 @@ def question_suffix(question: dict) -> str:
 
 
 def pick_question(conn) -> dict | None:
-    """Следующий вопрос; в паке не повторяется, встроенная база идёт по кругу."""
-    pack_id = selected_pack(conn)
-    pack_base = _pack_store.get(pack_id) if pack_id is not None else None
-    used = set(state_get(conn, "used", []))
-    if pack_base is not None:
-        return pack_base.pick(used)
-    base = question_base()
-    question = base.pick(used)
-    if question is None and used:
-        state_set(conn, "used", [])
-        question = base.pick(set())
-    return question
+    """Следующий вопрос выбранного пака; вопросы в паке не повторяются."""
+    base = pack_base(selected_pack(conn))
+    if base is None:
+        return None
+    return base.pick(set(state_get(conn, "used", [])))
 
 
 def pack_title(pack_id: int) -> str:
@@ -388,13 +373,12 @@ def ask_question(conn) -> bool:
         if active_round(conn):
             return False
         pack_id = selected_pack(conn)
-        if pack_id is not None and _pack_store.get(pack_id) is None:
-            state_set(conn, "pack", None)   # файл пака пропал — работаем от базы
-            pack_id = None
+        if _pack_store.get(pack_id) is None:
+            state_set(conn, "pack", DEFAULT_PACK)   # файл пака пропал — основная база
+            pack_id = DEFAULT_PACK
         question = pick_question(conn)
         if not question:
-            if pack_id is not None:
-                note_pack_exhausted(conn, pack_id)
+            note_pack_exhausted(conn, pack_id)
             return False
         text = f"❓ Викторина\n\n{question['question']}\n\n{ANSWER_HINT}"
         thread = selected_topic(conn)
@@ -761,7 +745,7 @@ def handle_admin_command(conn, msg: dict, command: str) -> None:
 PACK_LIST_LIMIT = 40
 
 
-def pack_list_text(packs: list[dict], current: int | None,
+def pack_list_text(packs: list[dict], current: int,
                    remaining: dict[int, int] | None = None) -> str:
     """Список паков для чата: номер, название, сложность, сколько ещё не задано."""
     if not packs:
@@ -777,14 +761,12 @@ def pack_list_text(packs: list[dict], current: int | None,
                      f"(TrueDL {truedl}) · {pack['count']} вопр. · осталось {left}{mark}")
     if len(packs) > PACK_LIST_LIMIT:
         lines.append(f"…и ещё {len(packs) - PACK_LIST_LIMIT}")
-    if current is None:
-        lines.append("\nСейчас вопросы из встроенной базы.")
-    lines.append("Выбрать: /pack <номер>, вернуться к базе: /pack main.")
+    lines.append("Выбрать: /pack <номер>.")
     return "\n".join(lines)
 
 
 def handle_pack_command(conn, msg: dict, text: str) -> None:
-    """Паки: /pack — список, /pack <id> — выбрать, /pack main — встроенная база."""
+    """Паки: /pack — список, /pack <id> — выбрать (0 — основная база)."""
     if not is_chat_admin(msg):
         return
     args = text.split()[1:]
@@ -795,15 +777,12 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
         return
 
     target = args[0].casefold()
-    if target in ("main", "base", "база", "основная"):
-        pack_id = None
-    elif target.isdigit():
-        pack_id = int(target)
-        if _pack_store.get(pack_id) is None:
-            send_to(conn, f"Пак {pack_id} не найден в {PACKS_DIR}.")
-            return
-    else:
-        send_to(conn, "Выберите пак: /pack <номер> или /pack main.")
+    if not target.isdigit():
+        send_to(conn, "Выберите пак: /pack <номер>.")
+        return
+    pack_id = int(target)
+    if _pack_store.get(pack_id) is None:
+        send_to(conn, f"Пак {pack_id} не найден в {PACKS_DIR}.")
         return
 
     was_exhausted = exhausted_pack(conn)
@@ -813,7 +792,7 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
     row = active_round(conn)
     if row:
         close_round(conn, row)                 # переключение сразу: старый закрываем
-    if pack_id is not None and exhausted_pack(conn) == pack_id:
+    if exhausted_pack(conn) == pack_id:
         base = _pack_store.get(pack_id)
         used = set(state_get(conn, "used", []))
         if base is not None and base.pick(used):
@@ -822,7 +801,7 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
             send_to(conn, f"В паке {pack_id} закончились вопросы — выберите другой "
                           f"или сбросьте историю: /reset_pack {pack_id}.")
             return
-    where = "встроенной базы" if pack_id is None else f"пака {pack_id}"
+    where = "основной базы" if pack_id == DEFAULT_PACK else f"пака {pack_id}"
     if (is_stopped(conn) or paused_until(conn) or auto_paused(conn)
             or not can_ask(datetime.now(TZ_UFA))):
         hint = " Игра на паузе — возобновить: /resume." if auto_paused(conn) else ""
@@ -833,7 +812,7 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
 
 
 def handle_reset_pack_command(conn, msg: dict, text: str) -> None:
-    """Сбросить историю вопросов пака: /reset_pack <номер>."""
+    """Сбросить историю вопросов пака: /reset_pack <номер> (0 — основная база)."""
     if not is_chat_admin(msg):
         return
     args = text.split()[1:]
