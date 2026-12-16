@@ -175,6 +175,31 @@ def standings(conn, day: str) -> list[str]:
     return [f"{i}. {r['name']} — {r['points']}" for i, r in enumerate(rows, 1)]
 
 
+def plural_points(points: int) -> str:
+    """«1 очко», «2 очка», «5 очков» — для реплик в чат."""
+    n = abs(int(points))
+    if n % 10 == 1 and n % 100 != 11:
+        word = "очко"
+    elif 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        word = "очка"
+    else:
+        word = "очков"
+    return f"{n} {word}"
+
+
+def score_line(conn, uid) -> str:
+    """Реплика о счёте игрока: сколько у него очков и сколько до первого места."""
+    today = ensure_day(conn)
+    row = conn.execute("SELECT points FROM daily WHERE day=? AND user_id=?",
+                       (today, uid)).fetchone()
+    mine = row["points"] if row else 0
+    best = conn.execute("SELECT MAX(points) AS best FROM daily WHERE day=?",
+                        (today,)).fetchone()["best"] or 0
+    if mine >= best:
+        return f"У вас {plural_points(mine)}, вы на первом месте."
+    return f"У вас {plural_points(mine)}, до первого места {plural_points(best - mine)}."
+
+
 def send_day_summary(conn, now: datetime | None = None) -> bool:
     """Итоги дня в чат — один раз за день. Возвращает, отправлены ли они сейчас."""
     today = day_key(now)
@@ -887,8 +912,9 @@ def accept_answer(conn, msg: dict, row, question: dict) -> None:
         )
         conn.commit()
         note_closed_round(conn, row)
+        score = score_line(conn, uid)
         comment = question_suffix(question)
-        send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.{comment}",
+        send(f"✅ Верно, {name}! Ответ: {question['answer']}. +1 очко.\n{score}{comment}",
              reply_to=msg.get("message_id"), thread=row["thread"])
         now_dt = datetime.now(TZ_UFA)
         if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn) or auto_paused(conn):

@@ -220,6 +220,48 @@ class ReplyGateTest(BotTest):
         self.assertEqual([], self.sent)
 
 
+class ScoreLineTest(BotTest):
+    """После «Верно» бот называет счёт игрока и отставание от первого места."""
+
+    def give_points(self, uid, name, points):
+        today = bot.ensure_day(self.conn)
+        self.conn.execute(
+            "INSERT INTO daily(day, user_id, name, points, correct) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(day, user_id) DO UPDATE SET points=excluded.points, name=excluded.name",
+            (today, uid, name, points, points),
+        )
+        self.conn.commit()
+
+    def verdict(self, uid=1, name="игрок"):
+        row, question = self.ask()
+        self.sent.clear()
+        self.reply(question["answer"], row, uid=uid, name=name)
+        return self.sent[0]
+
+    def test_shows_gap_to_the_leader(self):
+        self.give_points(2, "лидер", 3)
+        self.assertIn("У вас 1 очко, до первого места 2 очка.", self.verdict())
+
+    def test_first_place_when_nobody_is_ahead(self):
+        self.assertIn("У вас 1 очко, вы на первом месте.", self.verdict())
+
+    def test_shared_first_place_counts_as_first(self):
+        self.give_points(2, "лидер", 1)
+        self.assertIn("вы на первом месте", self.verdict())
+
+    def test_points_reset_with_new_day(self):
+        self.give_points(2, "лидер", 5)
+        bot.state_set(self.conn, "day", "2000-01-01")
+        self.assertIn("вы на первом месте", self.verdict())
+
+    def test_plural_forms(self):
+        cases = {1: "1 очко", 2: "2 очка", 4: "4 очка", 5: "5 очков", 11: "11 очков",
+                 21: "21 очко", 22: "22 очка", 111: "111 очков", 112: "112 очков"}
+        for n, text in cases.items():
+            with self.subTest(n=n):
+                self.assertEqual(text, bot.plural_points(n))
+
+
 class DailyTest(BotTest):
     """Дневная статистика, /top и итоги дня."""
 
