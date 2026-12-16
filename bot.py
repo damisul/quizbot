@@ -109,7 +109,9 @@ def db() -> sqlite3.Connection:
             deadline REAL,
             closed INTEGER DEFAULT 0,
             winner_id INTEGER,
-            winner_name TEXT
+            winner_name TEXT,
+            pack INTEGER NOT NULL DEFAULT 0,
+            thread INTEGER
         );
         CREATE TABLE IF NOT EXISTS state (
             key TEXT PRIMARY KEY,
@@ -132,8 +134,45 @@ def db() -> sqlite3.Connection:
         conn.execute("ALTER TABLE rounds ADD COLUMN pack INTEGER")
     if "thread" not in columns:
         conn.execute("ALTER TABLE rounds ADD COLUMN thread INTEGER")
+    migrate_null_pack(conn)
     conn.commit()
     return conn
+
+
+def migrate_null_pack(conn) -> None:
+    """Бывшая встроенная база (pack=NULL) — это пак 0; колонка становится NOT NULL.
+
+    В state «pack» хранится JSON-ом, поэтому NULL там — это строка 'null':
+    заменяем её на '0'. В rounds старую колонку без NOT NULL пересобираем
+    (SQLite не умеет ALTER COLUMN), иначе ограничение не появится.
+    """
+    conn.execute("UPDATE state SET value='0' WHERE key='pack' AND value='null'")
+    conn.execute("UPDATE rounds SET pack=? WHERE pack IS NULL", (DEFAULT_PACK,))
+    info = {row["name"]: row for row in conn.execute("PRAGMA table_info(rounds)")}
+    if info.get("pack") is not None and not info["pack"]["notnull"]:
+        conn.executescript(
+            """
+            ALTER TABLE rounds RENAME TO rounds_old;
+            CREATE TABLE rounds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                qid TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER,
+                started_at REAL NOT NULL,
+                deadline REAL,
+                closed INTEGER DEFAULT 0,
+                winner_id INTEGER,
+                winner_name TEXT,
+                pack INTEGER NOT NULL DEFAULT 0,
+                thread INTEGER
+            );
+            INSERT INTO rounds(id, qid, chat_id, message_id, started_at, deadline, closed,
+                               winner_id, winner_name, pack, thread)
+                SELECT id, qid, chat_id, message_id, started_at, deadline, closed,
+                       winner_id, winner_name, COALESCE(pack, 0), thread FROM rounds_old;
+            DROP TABLE rounds_old;
+            """
+        )
 
 
 def state_get(conn, key: str, default=None):
@@ -287,20 +326,15 @@ def exhausted_pack(conn) -> int | None:
     return int(pack_id) if pack_id is not None else None
 
 
-def pack_base(pack_id: int | None) -> QuestionBase | None:
-    """База пака; pack=NULL в старых раундах — это основная база (пак 0)."""
-    return _pack_store.get(DEFAULT_PACK if pack_id is None else pack_id)
+def pack_base(pack_id: int) -> QuestionBase | None:
+    """База пака по номеру (0 — основная база)."""
+    return _pack_store.get(pack_id)
 
 
 def question_for_round(row) -> dict | None:
-    """Вопрос раунда: ищем в его паке, иначе в основной базе."""
-    for pack_id in (row["pack"], DEFAULT_PACK):
-        base = pack_base(pack_id)
-        if base is not None:
-            question = base.get(row["qid"])
-            if question:
-                return question
-    return None
+    """Вопрос раунда ищем в его паке."""
+    base = pack_base(row["pack"])
+    return base.get(row["qid"]) if base is not None else None
 
 
 def question_suffix(question: dict) -> str:

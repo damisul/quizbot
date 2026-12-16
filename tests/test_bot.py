@@ -673,9 +673,40 @@ class PackCommandTest(BotTest):
         self.assertEqual(0, bot.selected_pack(self.conn))
         self.assertTrue(any("Выберите пак" in text for text in self.sent))
 
-    def test_old_round_without_pack_reads_base(self):
-        row = {"pack": None, "qid": "q0001"}
-        self.assertEqual("Вопрос из базы?", bot.question_for_round(row)["question"])
+    def test_migration_replaces_null_pack_with_zero(self):
+        """Старая база: rounds.pack без NOT NULL, state pack = JSON null."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old.db"
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                """
+                CREATE TABLE rounds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, qid TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL, message_id INTEGER,
+                    started_at REAL NOT NULL, deadline REAL,
+                    closed INTEGER DEFAULT 0, winner_id INTEGER, winner_name TEXT,
+                    pack INTEGER, thread INTEGER);
+                CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO rounds(qid, chat_id, started_at, pack) VALUES('q0001', 1, 1.0, NULL);
+                INSERT INTO state(key, value) VALUES('pack', 'null');
+                """
+            )
+            conn.commit()
+            conn.close()
+            saved = bot.DB_PATH
+            bot.DB_PATH = str(path)
+            try:
+                conn = bot.db()
+            finally:
+                bot.DB_PATH = saved
+            with conn:
+                info = {r["name"]: r for r in conn.execute("PRAGMA table_info(rounds)")}
+                self.assertEqual(1, info["pack"]["notnull"])
+                self.assertEqual(0, conn.execute("SELECT pack FROM rounds").fetchone()["pack"])
+                self.assertEqual(0, bot.selected_pack(conn))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO rounds(qid, chat_id, started_at, pack) VALUES('q3', 1, 1.0, NULL)")
+            conn.close()
 
     def test_unknown_pack_is_reported(self):
         bot.handle_message(self.conn, self.message("/pack 999"))
@@ -785,8 +816,7 @@ class PackExhaustionTest(BotTest):
 
     def test_main_base_is_pack_zero_and_exhausts(self):
         self.write_pack(0, [("q1", "Из базы?", "База")])
-        bot.state_set(self.conn, "pack", None)          # так было до перехода на пак 0
-        bot.state_set(self.conn, "used", ["q1"])
+        bot.state_set(self.conn, "used", ["q1"])        # ключа pack ещё нет — это пак 0
         self.assertEqual(0, bot.selected_pack(self.conn))
         self.assertFalse(bot.ask_question(self.conn))
         self.assertEqual(0, bot.exhausted_pack(self.conn))
