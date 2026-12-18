@@ -559,9 +559,12 @@ def skip_question(conn) -> None:
     if row and time.time() - row["started_at"] < 10:
         send_to(conn, "Вопрос только что задан — попробуй через несколько секунд.")
         return
-    if row:
-        close_round(conn, row, intro="Хорошо, пропустим этот вопрос. Ответ был")
-    ask_question(conn)
+    # закрытый раунд виден планировщику сразу, поэтому держим ASK_LOCK до конца
+    # отправки: ответ на пропущенный вопрос должен уйти в чат раньше нового
+    with ASK_LOCK:
+        if row:
+            close_round(conn, row, intro="Хорошо, пропустим этот вопрос. Ответ был")
+        ask_question(conn)
 
 
 def next_votes(conn, round_id: int) -> set[int]:
@@ -983,22 +986,25 @@ def tick(conn, now: datetime) -> str:
     if is_stopped(conn) or paused_until(conn) or exhausted_pack(conn) or auto_paused(conn):
         return "frozen"
 
-    row = active_round(conn)
-    if row and row["deadline"] is not None and time.time() > row["deadline"]:
-        close_round(conn, row)          # показать ответ
-        row = None
-        action = "reveal"
-    else:
-        action = "idle"
+    # та же гонка, что и в ответе: закрытый раунд виден потоку опроса сразу,
+    # поэтому показ ответа и следующий вопрос идут под одним ASK_LOCK
+    with ASK_LOCK:
+        row = active_round(conn)
+        if row and row["deadline"] is not None and time.time() > row["deadline"]:
+            close_round(conn, row)          # показать ответ
+            row = None
+            action = "reveal"
+        else:
+            action = "idle"
 
-    if row is None and auto_paused(conn) and action == "reveal":
-        action = "auto-pause"           # третий молчаливый раунд подряд
-    if row is None and can_ask(now) and not auto_paused(conn):
-        ask_question(conn)              # сразу следующий вопрос
-        action = "reveal+ask" if action == "reveal" else "ask"
-    elif row is None and in_day(now) and not can_ask(now):
-        if send_day_summary(conn, now):  # вопросы на сегодня кончились
-            action = "summary"
+        if row is None and auto_paused(conn) and action == "reveal":
+            action = "auto-pause"           # третий молчаливый раунд подряд
+        if row is None and can_ask(now) and not auto_paused(conn):
+            ask_question(conn)              # сразу следующий вопрос
+            action = "reveal+ask" if action == "reveal" else "ask"
+        elif row is None and in_day(now) and not can_ask(now):
+            if send_day_summary(conn, now):  # вопросы на сегодня кончились
+                action = "summary"
     return action
 
 
