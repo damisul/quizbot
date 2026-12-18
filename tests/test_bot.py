@@ -335,6 +335,7 @@ class AnswerOrderTest(unittest.TestCase):
         self._ids = itertools.count(1)
         self.congrats_sending = threading.Event()
         self.release_congrats = threading.Event()
+        self.hold_prefix = "✅"
         self.threads = []
         bot.send = self._send
         self.conn = bot.db()
@@ -353,7 +354,7 @@ class AnswerOrderTest(unittest.TestCase):
     def _send(self, text, reply_to=None, thread=None, chat_id=None):
         # сообщение появляется в чате в момент возврата отправки, поэтому тест
         # придерживает поздравление и смотрит, что успеет отправить планировщик
-        if text.startswith("✅"):
+        if text.startswith(self.hold_prefix):
             self.congrats_sending.set()
             self.release_congrats.wait(5)
         self.sent.append(text)
@@ -398,6 +399,47 @@ class AnswerOrderTest(unittest.TestCase):
                          "порядок сообщений: сначала поздравление")
         self.assertEqual(1, len([s for s in self.sent if s.startswith("❓")]),
                          "планировщик задал второй вопрос")
+
+    def test_skip_reveal_goes_before_next_question(self):
+        """«/next»: ответ на пропущенный вопрос уходит раньше нового вопроса."""
+        self.assertTrue(bot.ask_question(self.conn))
+        row = bot.active_round(self.conn)
+        self.conn.execute("UPDATE rounds SET started_at=? WHERE id=?",
+                          (time.time() - 60, row["id"]))
+        self.conn.commit()
+        self.sent.clear()
+        self.hold_prefix = "Хорошо, пропустим"
+
+        msg = {"chat": {"id": CHAT}, "from": {"id": 1, "username": "админ"},
+               "text": "/next", "message_id": 102}
+        skipper = threading.Thread(target=bot.handle_message, args=(self.conn, msg))
+        self.threads.append(skipper)
+        skipper.start()
+        self.assertTrue(self.congrats_sending.wait(5), "ответ на пропуск не отправлялся")
+
+        errors = []
+
+        def run_tick():
+            try:
+                bot.tick(self.scheduler_conn, datetime.now(bot.TZ_UFA))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        ticker = threading.Thread(target=run_tick)
+        self.threads.append(ticker)
+        ticker.start()
+        time.sleep(0.3)                  # планировщик успевает дойти до отправки вопроса
+        self.assertEqual([], [s for s in self.sent if s.startswith("❓")],
+                         "новый вопрос ушёл раньше ответа на пропущенный")
+
+        self.release_congrats.set()
+        skipper.join(5)
+        ticker.join(5)
+        self.assertEqual([], errors)
+        self.assertTrue(self.sent[0].startswith("Хорошо, пропустим этот вопрос"),
+                        "первым должен идти ответ на пропущенный вопрос")
+        self.assertTrue(self.sent[1].startswith("❓"))
+        self.assertEqual(1, len([s for s in self.sent if s.startswith("❓")]))
 
 
 class CommandsTest(BotTest):
@@ -458,6 +500,29 @@ class CommandsTest(BotTest):
         bot.handle_message(self.conn, self.message("/next"))
         self.assertTrue(self.sent[0].startswith("Хорошо, пропустим этот вопрос. Ответ был"))
         self.assertEqual(1, len(self.questions_sent()))
+
+    def test_skip_reveals_explanation(self):
+        """При пропуске показываем не только ответ, но и комментарий, если он есть."""
+        _, question = self.ask_old()
+        question["comment"] = "пояснение к пропущенному вопросу"
+        self.sent.clear()
+        bot.handle_message(self.conn, self.message("/next"))
+        text = self.sent[0]
+        self.assertIn(question["answer"], text)
+        self.assertIn("пояснение к пропущенному вопросу", text)
+
+    def test_timeout_reveals_explanation(self):
+        """Автозакрытие по таймеру тоже показывает комментарий."""
+        row, question = self.ask()
+        question["comment"] = "пояснение по таймеру"
+        self.conn.execute("UPDATE rounds SET deadline=? WHERE id=?",
+                          (time.time() - 1, row["id"]))
+        self.conn.commit()
+        self.sent.clear()
+        bot.tick(self.conn, datetime.now(bot.TZ_UFA))
+        text = next(s for s in self.sent if s.startswith("Ответ:"))
+        self.assertIn(question["answer"], text)
+        self.assertIn("пояснение по таймеру", text)
 
     def test_help_lists_current_commands(self):
         self.sent.clear()
