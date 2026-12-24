@@ -207,7 +207,8 @@ _JUDGE = re.compile(
     r"(по смыслу|по фамилии|по слову|по упоминанию|синоним|описательн|"
     r"без неверных уточнений|с незначительн|ответы? с указанием|"
     r"обязательным упоминанием|не засчитыва|засчитыва|достаточно|"
-    r"в любом порядке|в произвольной|в этом порядке|в любой форме|вместо просто)",
+    r"в любом порядке|в произвольной|в этом порядке|в любой форме|вместо просто|"
+    r"точн\w*\s+ответ)",
     re.IGNORECASE,
 )
 
@@ -276,6 +277,8 @@ def split_aliases(value: str, answer: str) -> list[str]:
             if len(candidate.split()) > 6:  # описание, а не ответ
                 continue
             key = normalize(candidate)
+            if len(key) < 2 or key.isdigit():
+                continue
             if not key or key in seen:
                 continue
             seen.add(key)
