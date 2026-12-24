@@ -1113,7 +1113,8 @@ class ConverterTest(unittest.TestCase):
 
     def test_judge_instructions_are_not_aliases(self):
         for instruction in ["по смыслу", "по фамилии без уточнений",
-                            "синонимичные ответы", "в любом порядке"]:
+                            "синонимичные ответы", "в любом порядке",
+                            "точный ответ", "точные ответы"]:
             with self.subTest(instruction=instruction):
                 self.assertEqual([], self.g.split_aliases(instruction, "Ответ"))
         self.assertEqual("снимает", self.g.split_aliases("снимает [его]", "фотографирует")[0])
