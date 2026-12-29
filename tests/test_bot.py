@@ -832,10 +832,28 @@ class PackExhaustionTest(BotTest):
         bot.state_set(self.conn, "used", ["gq71", "gq72"])
         bot.handle_message(self.conn, self.message("/pack"))
         listing = next(text for text in self.sent if text.startswith("📦"))
-        self.assertIn("7 · Пак 7", listing)
-        self.assertIn("осталось 0", listing)
+        self.assertNotIn("7 · Пак 7", listing)          # пройденный — скрыт
         self.assertIn("8 · Пак 8", listing)
         self.assertIn("осталось 1", listing)
+        self.assertIn("/pack finished", listing)
+
+    def test_pack_finished_lists_passed_packs(self):
+        bot.state_set(self.conn, "used", ["gq71", "gq72"])
+        bot.handle_message(self.conn, self.message("/pack finished"))
+        listing = next(text for text in self.sent if text.startswith("📦"))
+        self.assertIn("Пройденные паки", listing)
+        self.assertIn("7 · Пак 7", listing)
+        self.assertIn("осталось 0", listing)
+        self.assertNotIn("8 · Пак 8", listing)
+
+    def test_pack_finished_empty(self):
+        bot.handle_message(self.conn, self.message("/pack finished"))
+        self.assertTrue(any("Пройденных паков пока нет" in t for t in self.sent))
+
+    def test_pack_list_all_finished_message(self):
+        bot.state_set(self.conn, "used", ["gq71", "gq72", "gq81"])
+        bot.handle_message(self.conn, self.message("/pack"))
+        self.assertTrue(any("Все паки пройдены" in t for t in self.sent))
 
     def test_reset_pack_restores_history_and_resumes(self):
         self.exhaust()

@@ -609,8 +609,9 @@ HELP_TEXT = (
     "/pause — пауза до завтрашнего утра\n"
     "/stop — остановить бота\n"
     "/start — запустить снова\n"
-    "/pack — список паков, остаток вопросов и выбор пака\n"
+    "/pack — паки с оставшимися вопросами, выбор — /pack <номер>\n"
     "/reset_pack <номер> — сбросить историю вопросов пака\n"
+    "/pack finished — пройденные паки\n"
     "/topic — писать в эту тему (для форумов)"
 )
 
@@ -622,7 +623,7 @@ ADMIN_COMMANDS = [
     {"command": "resume", "description": "Снять паузу"},
     {"command": "stop", "description": "Остановить бота"},
     {"command": "start", "description": "Запустить бота снова"},
-    {"command": "pack", "description": "Список паков и выбор пака"},
+    {"command": "pack", "description": "Паки с оставшимися вопросами и выбор пака"},
     {"command": "reset_pack", "description": "Сбросить историю вопросов пака"},
     {"command": "topic", "description": "Писать вопросы в эту тему"},
 ]
@@ -783,22 +784,35 @@ PACK_LIST_LIMIT = 40
 
 
 def pack_list_text(packs: list[dict], current: int,
-                   remaining: dict[int, int] | None = None) -> str:
-    """Список паков для чата: номер, название, сложность, сколько ещё не задано."""
+                   remaining: dict[int, int] | None = None,
+                   finished: bool = False) -> str:
+    """Список паков для чата: номер, название, сложность, сколько ещё не задано.
+
+    По умолчанию — только паки, где остались непоказанные вопросы; finished=True —
+    только «пройденные» (все вопросы уже задавались).
+    """
     if not packs:
         return (f"Паков нет. Положите файлы <id>.json в {PACKS_DIR} "
                 "и выберите пак командой /pack <номер>.")
     remaining = remaining or {}
-    lines = ["📦 Паки вопросов:"]
-    for pack in packs[:PACK_LIST_LIMIT]:
+    shown = [p for p in packs
+             if (remaining.get(p["id"], p["count"]) == 0) == finished]
+    if not shown:
+        return ("Все паки пройдены — непоказанных вопросов не осталось."
+                if not finished else "Пройденных паков пока нет.")
+    lines = ["📦 Пройденные паки:" if finished else "📦 Паки вопросов:"]
+    for pack in shown[:PACK_LIST_LIMIT]:
         truedl = "—" if pack["truedl"] is None else f"{pack['truedl']:.1f}"
         left = remaining.get(pack["id"], pack["count"])
         mark = " ← выбран" if pack["id"] == current else ""
         lines.append(f"{pack['id']} · {pack['title']} · {pack['difficulty']} "
                      f"(TrueDL {truedl}) · {pack['count']} вопр. · осталось {left}{mark}")
-    if len(packs) > PACK_LIST_LIMIT:
-        lines.append(f"…и ещё {len(packs) - PACK_LIST_LIMIT}")
-    lines.append("Выбрать: /pack <номер>.")
+    if len(shown) > PACK_LIST_LIMIT:
+        lines.append(f"…и ещё {len(shown) - PACK_LIST_LIMIT}")
+    if finished:
+        lines.append("Вернуть пак в работу: /reset_pack <номер>.")
+    else:
+        lines.append("Выбрать: /pack <номер>. Пройденные паки: /pack finished.")
     return "\n".join(lines)
 
 
@@ -814,6 +828,11 @@ def handle_pack_command(conn, msg: dict, text: str) -> None:
         return
 
     target = args[0].casefold()
+    if target == "finished":
+        used = set(state_get(conn, "used", []))
+        send_to(conn, pack_list_text(_pack_store.list(), selected_pack(conn),
+                                     _pack_store.remaining(used), finished=True))
+        return
     if not target.isdigit():
         send_to(conn, "Выберите пак: /pack <номер>.")
         return
